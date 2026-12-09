@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyo_dis_failed
+*.egg-info/
+.dist/
+build/
+.tmp/
+.venv/
+venv/
+
+# local scratch / large outputs
+extracted/
+*.log
+temp_*.py
+/smoke_*.txt
