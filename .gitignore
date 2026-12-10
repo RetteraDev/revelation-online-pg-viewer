@@ -1,15 +1,19 @@
+﻿# Локальные артефакты
+/target/
+/core/target/
+/decompiled/
+/extracted/
+/_out*/
+/tmp/
+
+# Python-мусор (на случай локальных экспериментов)
 __pycache__/
 *.py[cod]
-*.pyo_dis_failed
-*.egg-info/
-.dist/
-build/
-.tmp/
-.venv/
-venv/
 
-# local scratch / large outputs
-extracted/
+# Логи/временные файлы
 *.log
-temp_*.py
-/smoke_*.txt
+*.tmp
+
+# Системное
+.DS_Store
+Thumbs.db
