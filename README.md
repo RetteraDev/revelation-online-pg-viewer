@@ -133,6 +133,17 @@ cd C:\FromPC\reverse\RevOnline\core
 cargo check
 ```
 
+### Сборка WASM для web
+
+WASM-обвязка лежит в ядре (`core/src/wasm_api.rs`, feature `wasm`), отдельного crate нет.
+
+```powershell
+cd C:\FromPC\reverse\RevOnline\core
+npx --yes wasm-pack build --target web --out-dir ../web/src/wasm/pkg --release -- --no-default-features --features wasm
+```
+
+После этого фронт (`web/`) использует пакет `web/src/wasm/pkg/`.
+
 ### Демо `.pg`
 
 ```powershell

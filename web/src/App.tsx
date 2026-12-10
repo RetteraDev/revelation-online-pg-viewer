@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
@@ -6,6 +6,7 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
+  Loader2,
   Search,
 } from "lucide-react"
 
@@ -13,34 +14,70 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { mockArchive, mockTree, type MockNode } from "@/lib/mock-data"
+import { listDir, openArchive, type PgEntry } from "@/lib/pg"
 import { cn } from "@/lib/utils"
 
 const PAGE_SIZE = 50
 
-function formatSize(size: number | null, kind: MockNode["kind"]) {
+type Node = {
+  name: string
+  path: string
+  kind: "dir" | "file"
+  size: number | null
+  ext: string
+  children?: Node[]
+  loaded?: boolean
+  loading?: boolean
+  error?: string
+}
+
+function formatSize(size: number | null, kind: Node["kind"]) {
   if (kind === "dir" || size == null) return ""
   if (size < 1024) return `${size} Б`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} КБ`
   return `${(size / (1024 * 1024)).toFixed(2)} МБ`
 }
 
-function filterTree(nodes: MockNode[], query: string): MockNode[] {
+function toNode(e: PgEntry): Node {
+  return {
+    name: e.name,
+    path: e.path,
+    kind: e.is_dir ? "dir" : "file",
+    size: e.is_dir ? null : e.size,
+    ext: e.extension || "",
+    children: e.is_dir ? [] : undefined,
+    loaded: !e.is_dir,
+  }
+}
+
+function sortNodes(nodes: Node[]): Node[] {
+  return [...nodes].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+  })
+}
+
+function filterTree(nodes: Node[], query: string): Node[] {
   const q = query.trim().toLowerCase()
   if (!q) return nodes
-
-  const out: MockNode[] = []
+  const out: Node[] = []
   for (const node of nodes) {
     if (node.kind === "dir") {
       const children = filterTree(node.children ?? [], query)
-      if (node.name.toLowerCase().includes(q) || children.length > 0) {
-        out.push({ ...node, children })
-      }
+      if (node.name.toLowerCase().includes(q) || children.length > 0) out.push({ ...node, children })
     } else if (node.name.toLowerCase().includes(q)) {
       out.push(node)
     }
   }
   return out
+}
+
+function updateNode(nodes: Node[], path: string, updater: (n: Node) => Node): Node[] {
+  return nodes.map((n) => {
+    if (n.path === path) return updater(n)
+    if (n.children) return { ...n, children: updateNode(n.children, path, updater) }
+    return n
+  })
 }
 
 function TreeRow({
@@ -53,12 +90,12 @@ function TreeRow({
   onSelect,
   onShowMore,
 }: {
-  node: MockNode
+  node: Node
   level: number
   expanded: Set<string>
   selectedPath: string | null
   visibleCounts: Record<string, number>
-  onToggle: (path: string) => void
+  onToggle: (node: Node) => void
   onSelect: (path: string) => void
   onShowMore: (path: string) => void
 }) {
@@ -68,7 +105,7 @@ function TreeRow({
   const children = node.children ?? []
   const shownCount = visibleCounts[node.path] ?? PAGE_SIZE
   const visibleChildren = children.slice(0, shownCount)
-  const hasMore = children.length > shownCount
+  const hasMore = node.loaded && children.length > shownCount
 
   return (
     <div>
@@ -78,24 +115,24 @@ function TreeRow({
           isActive && "bg-accent text-accent-foreground"
         )}
         style={{ paddingLeft: 8 + level * 14 }}
-        onClick={() => (isDir ? onToggle(node.path) : onSelect(node.path))}
+        onClick={() => (isDir ? onToggle(node) : onSelect(node.path))}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault()
-            if (isDir) onToggle(node.path)
+            if (isDir) onToggle(node)
             else onSelect(node.path)
           }
         }}
       >
         <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-          {isDir ? (
-            isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />
-          ) : null}
+          {isDir ? isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" /> : null}
         </span>
         <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-          {isDir ? (
+          {node.loading ? (
+            <Loader2 className="size-4 animate-spin" />
+          ) : isDir ? (
             isOpen ? <FolderOpen className="size-4" /> : <Folder className="size-4" />
           ) : (
             <FileCode2 className="size-4" />
@@ -109,8 +146,13 @@ function TreeRow({
         )}
       </div>
 
-      {isDir && isOpen && children.length > 0 && (
+      {isDir && isOpen && (
         <div>
+          {node.error && (
+            <div className="px-2 py-1 text-xs text-red-400" style={{ paddingLeft: 8 + (level + 1) * 14 + 20 }}>
+              {node.error}
+            </div>
+          )}
           {visibleChildren.map((child) => (
             <TreeRow
               key={child.path}
@@ -141,30 +183,74 @@ function TreeRow({
 }
 
 export default function App() {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const [archiveName, setArchiveName] = useState<string | null>(null)
+  const [archiveEntries, setArchiveEntries] = useState<number | null>(null)
+  const [tree, setTree] = useState<Node[]>([])
   const [query, setQuery] = useState("")
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(["client", "client/data", "common"]))
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
-  const visibleTree = useMemo(() => filterTree(mockTree, query), [query])
+  const visibleTree = useMemo(() => filterTree(tree, query), [tree, query])
   const rootCount = visibleCounts[""] ?? PAGE_SIZE
   const visibleRoot = visibleTree.slice(0, rootCount)
   const hasMoreRoot = visibleTree.length > rootCount
 
-  function toggle(path: string) {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(path)) next.delete(path)
-      else next.add(path)
-      return next
-    })
+  async function onOpenFile(file: File) {
+    setBusy(true)
+    setError(null)
+    setSelectedPath(null)
+    setExpanded(new Set())
+    setVisibleCounts({})
+    try {
+      const info = await openArchive(file)
+      setArchiveName(info.name)
+      setArchiveEntries(info.entries)
+      const root = await listDir("")
+      setTree(sortNodes(root.map(toNode)))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setTree([])
+      setArchiveName(null)
+      setArchiveEntries(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggle(node: Node) {
+    const isOpen = expanded.has(node.path)
+    if (isOpen) {
+      setExpanded((prev) => {
+        const next = new Set(prev)
+        next.delete(node.path)
+        return next
+      })
+      return
+    }
+
+    setExpanded((prev) => new Set(prev).add(node.path))
+    if (node.loaded || node.loading) return
+
+    setTree((prev) => updateNode(prev, node.path, (n) => ({ ...n, loading: true, error: undefined })))
+    try {
+      const children = sortNodes((await listDir(node.path)).map(toNode))
+      setTree((prev) =>
+        updateNode(prev, node.path, (n) => ({ ...n, children, loaded: true, loading: false }))
+      )
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setTree((prev) =>
+        updateNode(prev, node.path, (n) => ({ ...n, loading: false, error: msg }))
+      )
+    }
   }
 
   function showMore(path: string) {
-    setVisibleCounts((prev) => ({
-      ...prev,
-      [path]: (prev[path] ?? PAGE_SIZE) + PAGE_SIZE,
-    }))
+    setVisibleCounts((prev) => ({ ...prev, [path]: (prev[path] ?? PAGE_SIZE) + PAGE_SIZE }))
   }
 
   return (
@@ -175,12 +261,26 @@ export default function App() {
             <div className="font-semibold">
               <span>RevOnline PG Viewer</span>
             </div>
-            <Badge variant="secondary" className="font-normal">
-              {mockArchive.name}
-            </Badge>
+            {archiveName && (
+              <Badge variant="secondary" className="font-normal">
+                {archiveName}
+              </Badge>
+            )}
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" disabled>
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".pg"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                e.target.value = ""
+                if (f) void onOpenFile(f)
+              }}
+            />
+            <Button variant="outline" size="sm" onClick={() => inputRef.current?.click()} disabled={busy}>
+              {busy ? <Loader2 className="mr-2 size-4 animate-spin" /> : null}
               Открыть архив
             </Button>
           </div>
@@ -196,12 +296,19 @@ export default function App() {
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Поиск файлов..."
                   className="h-8 pl-8 text-[13px]"
+                  disabled={!archiveName}
                 />
               </div>
             </div>
 
             <ScrollArea className="min-h-0 flex-1">
               <div className="p-1">
+                {error && <div className="px-2 py-2 text-sm text-red-400">{error}</div>}
+                {!archiveName && !error && (
+                  <div className="px-3 py-6 text-center text-sm text-muted-foreground">
+                    Откройте `.pg` архив
+                  </div>
+                )}
                 {visibleRoot.map((node) => (
                   <TreeRow
                     key={node.path}
@@ -210,7 +317,7 @@ export default function App() {
                     expanded={expanded}
                     selectedPath={selectedPath}
                     visibleCounts={visibleCounts}
-                    onToggle={toggle}
+                    onToggle={(n) => void toggle(n)}
                     onSelect={setSelectedPath}
                     onShowMore={showMore}
                   />
@@ -225,7 +332,7 @@ export default function App() {
                     <Ellipsis className="size-4" />
                   </button>
                 )}
-                {visibleTree.length === 0 && (
+                {archiveName && visibleTree.length === 0 && !error && (
                   <div className="px-3 py-6 text-center text-sm text-muted-foreground">Ничего не найдено</div>
                 )}
               </div>
@@ -234,17 +341,20 @@ export default function App() {
 
           <section className="flex min-w-0 flex-1 flex-col">
             <div className="flex h-10 shrink-0 items-center border-b px-4 text-sm text-muted-foreground">
-              {selectedPath ? (
-                <span className="truncate">{selectedPath}</span>
-              ) : (
-                <span>Превью файла</span>
-              )}
+              {selectedPath ? <span className="truncate">{selectedPath}</span> : <span>Превью файла</span>}
             </div>
 
             <div className="flex min-h-0 flex-1 items-center justify-center p-6">
               <div className="text-center text-sm text-muted-foreground">
                 <div className="mb-2 text-foreground/80">Область превью</div>
-                <div>Пока пусто. Просмотр файлов и реальный API не подключены.</div>
+                <div>
+                  {archiveName
+                    ? "Файл выбран в дереве. Просмотр содержимого пока не подключён."
+                    : "Откройте .pg архив, чтобы увидеть содержимое."}
+                </div>
+                {archiveEntries != null && (
+                  <div className="mt-2 text-xs text-muted-foreground">Записей в TOC: {archiveEntries}</div>
+                )}
               </div>
             </div>
           </section>

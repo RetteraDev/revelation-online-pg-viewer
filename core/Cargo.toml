@@ -8,11 +8,21 @@ license = "MIT"
 [lib]
 name = "revonline_core"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["py27"]
+py27 = ["dep:pycdc", "dep:serde", "dep:serde_json"]
+wasm = ["dep:wasm-bindgen", "dep:serde", "dep:serde-wasm-bindgen", "dep:js-sys", "dep:console_error_panic_hook"]
 
 [dependencies]
 aes = "0.8"
 md5 = "0.7"
 thiserror = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-pycdc = "0.8"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+pycdc = { version = "0.8", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+js-sys = { version = "0.3", optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }

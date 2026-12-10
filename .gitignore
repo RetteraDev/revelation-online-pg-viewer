@@ -1,6 +1,7 @@
 ﻿# Локальные артефакты
 /target/
 /core/target/
+/wasm/target/
 /decompiled/
 /extracted/
 /_out*/

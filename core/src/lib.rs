@@ -1,5 +1,8 @@
 pub mod pg;
+#[cfg(feature = "py27")]
 pub mod py27;
+#[cfg(feature = "wasm")]
+pub mod wasm_api;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RevError {
