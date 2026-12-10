@@ -65,8 +65,10 @@ type PreviewState =
   | { status: "loading"; path: string; name: string }
   | { status: "script"; path: string; name: string; source: string; clean: boolean; bytes: Uint8Array }
   | { status: "image"; path: string; name: string; url: string; bytes: Uint8Array }
+  | { status: "audio"; path: string; name: string; url: string; bytes: Uint8Array; note?: string }
+  | { status: "video"; path: string; name: string; url: string; bytes: Uint8Array; note?: string }
   | { status: "error"; path: string; name: string; message: string; bytes?: Uint8Array }
-  | { status: "unsupported"; path: string; name: string; message: string }
+  | { status: "unsupported"; path: string; name: string; message: string; bytes?: Uint8Array }
 
 function isScriptName(name: string) {
   const lower = name.toLowerCase()
@@ -78,6 +80,16 @@ function isImageName(name: string) {
   return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".dds"].some((ext) => lower.endsWith(ext))
 }
 
+function isAudioName(name: string) {
+  const lower = name.toLowerCase()
+  return [".ogg", ".mp3", ".mp2", ".wav"].some((ext) => lower.endsWith(ext))
+}
+
+function isVideoName(name: string) {
+  const lower = name.toLowerCase()
+  return [".avi", ".bik", ".movie", ".mp4", ".webm"].some((ext) => lower.endsWith(ext))
+}
+
 function imageMime(name: string) {
   const lower = name.toLowerCase()
   if (lower.endsWith(".png")) return "image/png"
@@ -86,6 +98,19 @@ function imageMime(name: string) {
   if (lower.endsWith(".gif")) return "image/gif"
   if (lower.endsWith(".bmp")) return "image/bmp"
   if (lower.endsWith(".dds")) return "image/vnd-ms.dds"
+  return "application/octet-stream"
+}
+
+function mediaMime(name: string) {
+  const lower = name.toLowerCase()
+  if (lower.endsWith(".ogg")) return "audio/ogg"
+  if (lower.endsWith(".mp3") || lower.endsWith(".mp2")) return "audio/mpeg"
+  if (lower.endsWith(".wav")) return "audio/wav"
+  if (lower.endsWith(".mp4")) return "video/mp4"
+  if (lower.endsWith(".webm")) return "video/webm"
+  if (lower.endsWith(".avi")) return "video/x-msvideo"
+  if (lower.endsWith(".bik")) return "video/vnd.radgametools.bink"
+  if (lower.endsWith(".movie")) return "application/octet-stream"
   return "application/octet-stream"
 }
 
@@ -253,11 +278,15 @@ export default function App() {
 
   function setPreviewState(next: PreviewState) {
     const prev = previewRef.current
-    if (prev.status === "image" && (next.status !== "image" || next.url !== prev.url)) {
+    const prevUrl = prev.status === "image" || prev.status === "audio" || prev.status === "video" ? prev.url : null
+    const nextUrl = next.status === "image" || next.status === "audio" || next.status === "video" ? next.url : null
+    if (prevUrl && prevUrl !== nextUrl) {
       clearObjectUrl()
     }
-    if (next.status === "image") {
-      objectUrlRef.current = next.url
+    if (nextUrl && nextUrl.startsWith("blob:")) {
+      objectUrlRef.current = nextUrl
+    } else if (!nextUrl) {
+      objectUrlRef.current = null
     }
     previewRef.current = next
     setPreview(next)
@@ -298,6 +327,7 @@ export default function App() {
   async function onSelectFile(path: string, name: string, force = false) {
     cancelDecompile()
     setSelectedPath(path)
+
     if (isImageName(name)) {
       const req = ++previewReq.current
       setPreviewState({ status: "loading", path, name })
@@ -316,8 +346,29 @@ export default function App() {
       }
       return
     }
+
+    if (isAudioName(name) || isVideoName(name)) {
+      const req = ++previewReq.current
+      setPreviewState({ status: "loading", path, name })
+      try {
+        const bytes = await readFile(path)
+        if (previewReq.current !== req) return
+        const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mediaMime(name) }))
+        if (isAudioName(name)) {
+          setPreviewState({ status: "audio", path, name, url, bytes })
+        } else {
+          setPreviewState({ status: "video", path, name, url, bytes })
+        }
+      } catch (e) {
+        if (previewReq.current !== req) return
+        const message = e instanceof Error ? e.message : String(e)
+        setPreviewState({ status: "error", path, name, message })
+      }
+      return
+    }
+
     if (!isScriptName(name)) {
-      setPreviewState({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты и изображения." })
+      setPreviewState({ status: "unsupported", path, name, message: "Для этого типа пока нет просмотрщика. Можно скачать файл." })
       return
     }
 
@@ -480,18 +531,33 @@ export default function App() {
           <section className="flex min-w-0 flex-1 flex-col">
             <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b px-4 text-sm">
               <div className="min-w-0 truncate text-muted-foreground">
-                {selectedPath ? selectedPath : "Превью файла"}
+                {selectedPath ? selectedPath : "Файл не выбран"}
               </div>
-              {(preview.status === "script" || preview.status === "error" || preview.status === "image") && (isScriptName(preview.name) || isImageName(preview.name)) && (
+              {(preview.status === "script" || preview.status === "error" || preview.status === "image" || preview.status === "audio" || preview.status === "video") && (
                 <div className="flex shrink-0 items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void onSelectFile(preview.path, preview.name, true)}
-                  >
-                    Повторить декомпиляцию
-                  </Button>
-                  {preview.bytes && (
+                  {(preview.status === "script" || (preview.status === "error" && isScriptName(preview.name))) && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void onSelectFile(preview.path, preview.name, true)}
+                    >
+                      Повторить декомпиляцию
+                    </Button>
+                  )}
+                  {(preview.status === "image" || preview.status === "audio" || preview.status === "video") && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const mime = preview.status === "image" ? imageMime(preview.name) : mediaMime(preview.name)
+                        downloadBlob(preview.name, preview.bytes, mime)
+                      }}
+                    >
+                      <Download className="size-4" />
+                      Скачать файл
+                    </Button>
+                  )}
+                  {(preview.status === "script" || (preview.status === "error" && preview.bytes && isScriptName(preview.name))) && preview.bytes && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -522,10 +588,10 @@ export default function App() {
               {preview.status === "idle" && (
                 <div className="flex h-full items-center justify-center p-6">
                   <div className="text-center text-sm text-muted-foreground">
-                    <div className="mb-2 text-foreground/80">Область превью</div>
+                    <div className="mb-2 text-foreground/80">Область просмотра</div>
                     <div>
                       {archiveName
-                        ? "Выберите файл в дереве. Скрипты декомпилируются, изображения показываются."
+                        ? "Выберите файл в дереве. Скрипты декомпилируются, изображения/аудио/видео показываются."
                         : "Откройте .pg архив, чтобы увидеть содержимое."}
                     </div>
                     {archiveEntries != null && (
@@ -539,9 +605,11 @@ export default function App() {
                 <div className="flex h-full items-center justify-center gap-3 text-sm text-muted-foreground">
                   <Loader2 className="size-4 animate-spin" />
                   <span>{isScriptName(preview.name) ? `Декомпилирую ${preview.name}...` : `Загружаю ${preview.name}...`}</span>
-                  <Button variant="outline" size="sm" onClick={onCancelDecompile}>
-                    Отменить
-                  </Button>
+                  {isScriptName(preview.name) && (
+                    <Button variant="outline" size="sm" onClick={onCancelDecompile}>
+                      Отмена
+                    </Button>
+                  )}
                 </div>
               )}
 
@@ -586,6 +654,54 @@ export default function App() {
                   </div>
                   <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
                     <img src={preview.url} alt={preview.name} className="max-h-full max-w-full object-contain" />
+                  </div>
+                </div>
+              )}
+
+              {preview.status === "audio" && (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">
+                    Аудио: {preview.name}
+                  </div>
+                  <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 p-6">
+                    <audio
+                      controls
+                      preload="metadata"
+                      src={preview.url}
+                      className="w-full max-w-2xl"
+                      onError={() =>
+                        setPreviewState({ ...preview, note: "Браузер не смог воспроизвести этот формат. Можно скачать файл." })
+                      }
+                    />
+                    {preview.note && (
+                      <div className="max-w-2xl rounded-md border border-amber-900/40 bg-amber-950/20 px-3 py-2 text-sm text-amber-200">
+                        {preview.note}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {preview.status === "video" && (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">
+                    Видео: {preview.name}
+                  </div>
+                  <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-4">
+                    <video
+                      controls
+                      preload="metadata"
+                      src={preview.url}
+                      className="max-h-full max-w-full rounded-md bg-black"
+                      onError={() =>
+                        setPreviewState({ ...preview, note: "Браузер не смог воспроизвести этот формат/кодек. Можно скачать файл и открыть во внешнем плеере." })
+                      }
+                    />
+                    {preview.note && (
+                      <div className="max-w-2xl rounded-md border border-amber-900/40 bg-amber-950/20 px-3 py-2 text-sm text-amber-200">
+                        {preview.note}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
