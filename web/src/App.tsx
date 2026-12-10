@@ -18,6 +18,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { listDir, openArchive, readFile, type PgEntry } from "@/lib/pg"
 import { cancelDecompile, decompileInWorker } from "@/lib/decompile-worker"
 import { cn } from "@/lib/utils"
+import { ddsToDataUrl } from "@/lib/dds"
 
 const PAGE_SIZE = 50
 
@@ -62,13 +63,30 @@ function sortNodes(nodes: Node[]): Node[] {
 type PreviewState =
   | { status: "idle" }
   | { status: "loading"; path: string; name: string }
-  | { status: "ready"; path: string; name: string; source: string; clean: boolean; bytes: Uint8Array }
+  | { status: "script"; path: string; name: string; source: string; clean: boolean; bytes: Uint8Array }
+  | { status: "image"; path: string; name: string; url: string; bytes: Uint8Array }
   | { status: "error"; path: string; name: string; message: string; bytes?: Uint8Array }
   | { status: "unsupported"; path: string; name: string; message: string }
 
 function isScriptName(name: string) {
   const lower = name.toLowerCase()
   return lower.endsWith(".o") || lower.endsWith(".pyo") || lower.endsWith(".pyc")
+}
+
+function isImageName(name: string) {
+  const lower = name.toLowerCase()
+  return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".dds"].some((ext) => lower.endsWith(ext))
+}
+
+function imageMime(name: string) {
+  const lower = name.toLowerCase()
+  if (lower.endsWith(".png")) return "image/png"
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg"
+  if (lower.endsWith(".webp")) return "image/webp"
+  if (lower.endsWith(".gif")) return "image/gif"
+  if (lower.endsWith(".bmp")) return "image/bmp"
+  if (lower.endsWith(".dds")) return "image/vnd-ms.dds"
+  return "application/octet-stream"
 }
 
 function downloadBlob(name: string, data: Uint8Array | string, type: string) {
@@ -224,7 +242,23 @@ export default function App() {
   const previewReq = useRef(0)
   const previewRef = useRef<PreviewState>({ status: "idle" })
   const decompileCache = useRef<Map<string, { source: string; clean: boolean; bytes: Uint8Array }>>(new Map())
+  const objectUrlRef = useRef<string | null>(null)
+
+  function clearObjectUrl() {
+    if (objectUrlRef.current && objectUrlRef.current.startsWith("blob:")) {
+      URL.revokeObjectURL(objectUrlRef.current)
+    }
+    objectUrlRef.current = null
+  }
+
   function setPreviewState(next: PreviewState) {
+    const prev = previewRef.current
+    if (prev.status === "image" && (next.status !== "image" || next.url !== prev.url)) {
+      clearObjectUrl()
+    }
+    if (next.status === "image") {
+      objectUrlRef.current = next.url
+    }
     previewRef.current = next
     setPreview(next)
   }
@@ -264,8 +298,26 @@ export default function App() {
   async function onSelectFile(path: string, name: string, force = false) {
     cancelDecompile()
     setSelectedPath(path)
+    if (isImageName(name)) {
+      const req = ++previewReq.current
+      setPreviewState({ status: "loading", path, name })
+      try {
+        const bytes = await readFile(path)
+        if (previewReq.current !== req) return
+        const lower = name.toLowerCase()
+        const url = lower.endsWith(".dds")
+          ? ddsToDataUrl(bytes)
+          : URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: imageMime(name) }))
+        setPreviewState({ status: "image", path, name, url, bytes })
+      } catch (e) {
+        if (previewReq.current !== req) return
+        const message = e instanceof Error ? e.message : String(e)
+        setPreviewState({ status: "error", path, name, message })
+      }
+      return
+    }
     if (!isScriptName(name)) {
-      setPreviewState({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты (.o/.pyo/.pyc)." })
+      setPreviewState({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты и изображения." })
       return
     }
 
@@ -280,7 +332,7 @@ export default function App() {
       if (!force && canCache) {
         const cached = decompileCache.current.get(path)
         if (cached) {
-          setPreviewState({ status: "ready", path, name, source: cached.source, clean: cached.clean, bytes: cached.bytes })
+          setPreviewState({ status: "script", path, name, source: cached.source, clean: cached.clean, bytes: cached.bytes })
           return
         }
       }
@@ -290,7 +342,7 @@ export default function App() {
       if (bytes.length > CACHE_MIN_BYTES) {
         decompileCache.current.set(path, { source: result.source, clean: result.clean, bytes })
       }
-      setPreviewState({ status: "ready", path, name, source: result.source, clean: result.clean, bytes })
+      setPreviewState({ status: "script", path, name, source: result.source, clean: result.clean, bytes })
     } catch (e) {
       if (previewReq.current !== req) return
       const message = e instanceof Error ? e.message : String(e)
@@ -430,7 +482,7 @@ export default function App() {
               <div className="min-w-0 truncate text-muted-foreground">
                 {selectedPath ? selectedPath : "Превью файла"}
               </div>
-              {(preview.status === "ready" || preview.status === "error") && isScriptName(preview.name) && (
+              {(preview.status === "script" || preview.status === "error" || preview.status === "image") && (isScriptName(preview.name) || isImageName(preview.name)) && (
                 <div className="flex shrink-0 items-center gap-2">
                   <Button
                     variant="outline"
@@ -449,7 +501,7 @@ export default function App() {
                       Скачать байткод
                     </Button>
                   )}
-                  {preview.status === "ready" && (
+                  {preview.status === "script" && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -473,7 +525,7 @@ export default function App() {
                     <div className="mb-2 text-foreground/80">Область превью</div>
                     <div>
                       {archiveName
-                        ? "Выберите .o/.pyo файл в дереве — покажу декомпилированный исходник."
+                        ? "Выберите файл в дереве. Скрипты декомпилируются, изображения показываются."
                         : "Откройте .pg архив, чтобы увидеть содержимое."}
                     </div>
                     {archiveEntries != null && (
@@ -486,7 +538,7 @@ export default function App() {
               {preview.status === "loading" && (
                 <div className="flex h-full items-center justify-center gap-3 text-sm text-muted-foreground">
                   <Loader2 className="size-4 animate-spin" />
-                  <span>Декомпилирую {preview.name}...</span>
+                  <span>{isScriptName(preview.name) ? `Декомпилирую ${preview.name}...` : `Загружаю ${preview.name}...`}</span>
                   <Button variant="outline" size="sm" onClick={onCancelDecompile}>
                     Отменить
                   </Button>
@@ -513,7 +565,7 @@ export default function App() {
                 </div>
               )}
 
-              {preview.status === "ready" && (
+              {preview.status === "script" && (
                 <div className="flex h-full min-h-0 flex-col">
                   <div className="border-b px-4 py-2 text-xs text-muted-foreground">
                     Декомпилированный вид (исходный файл: {preview.name})
@@ -524,6 +576,17 @@ export default function App() {
                       <code>{preview.source}</code>
                     </pre>
                   </ScrollArea>
+                </div>
+              )}
+
+              {preview.status === "image" && (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">
+                    Изображение: {preview.name}
+                  </div>
+                  <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+                    <img src={preview.url} alt={preview.name} className="max-h-full max-w-full object-contain" />
+                  </div>
                 </div>
               )}
             </div>
