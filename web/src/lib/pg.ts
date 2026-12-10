@@ -1,5 +1,6 @@
 import init, {
   close_archive,
+  decompile_script,
   get_dir_entry_range,
   get_file_entry_range,
   list_dir_from_bytes,
@@ -18,6 +19,11 @@ export type PgEntry = {
 export type ArchiveInfo = {
   name: string;
   entries: number;
+};
+
+export type DecompileResult = {
+  source: string;
+  clean: boolean;
 };
 
 type Range = { offset: number; size: number };
@@ -73,6 +79,11 @@ export async function readFile(path: string): Promise<Uint8Array> {
   const raw = await readSlice(range.offset, range.size);
   const bytes = read_file_from_bytes(raw, range.offset) as Uint8Array | number[];
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+
+export async function decompileScript(bytes: Uint8Array): Promise<DecompileResult> {
+  await ensureWasm();
+  return decompile_script(bytes) as DecompileResult;
 }
 
 export async function closeArchive() {

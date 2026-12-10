@@ -4,6 +4,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use crate::pg::PgArchive;
+use crate::py27;
 
 #[derive(Serialize)]
 struct DirEntryDto {
@@ -113,6 +114,25 @@ pub fn read_file_from_bytes(raw: &[u8], entry_offset: u32) -> Result<Vec<u8>, Js
         let archive = borrow.as_ref().ok_or_else(|| JsValue::from_str("Архив не открыт"))?;
         archive.read_file_from_entry_bytes(raw, entry_offset).map_err(err_to_js)
     })
+}
+
+#[cfg(feature = "py27")]
+#[derive(Serialize)]
+struct DecompileResultDto {
+    source: String,
+    clean: bool,
+}
+
+/// Декомпилирует байты скрипта (.o/.pyo).
+#[cfg(feature = "py27")]
+#[wasm_bindgen]
+pub fn decompile_script(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let result = py27::decompile::decompile_bytes(bytes).map_err(err_to_js)?;
+    serde_wasm_bindgen::to_value(&DecompileResultDto {
+        source: result.source,
+        clean: result.clean,
+    })
+    .map_err(err_to_js)
 }
 
 #[wasm_bindgen]

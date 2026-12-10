@@ -139,7 +139,7 @@ WASM-обвязка лежит в ядре (`core/src/wasm_api.rs`, feature `was
 
 ```powershell
 cd C:\FromPC\reverse\RevOnline\core
-npx --yes wasm-pack build --target web --out-dir ../web/src/wasm/pkg --release -- --no-default-features --features wasm
+npx --yes wasm-pack build --target web --out-dir ../web/src/wasm/pkg --release -- --no-default-features --features wasm,py27
 ```
 
 После этого фронт (`web/`) использует пакет `web/src/wasm/pkg/`.

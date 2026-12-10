@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
+  Download,
   Ellipsis,
   FileCode2,
   Folder,
@@ -14,7 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { listDir, openArchive, type PgEntry } from "@/lib/pg"
+import { decompileScript, listDir, openArchive, readFile, type PgEntry } from "@/lib/pg"
 import { cn } from "@/lib/utils"
 
 const PAGE_SIZE = 50
@@ -57,6 +58,31 @@ function sortNodes(nodes: Node[]): Node[] {
   })
 }
 
+type PreviewState =
+  | { status: "idle" }
+  | { status: "loading"; path: string; name: string }
+  | { status: "ready"; path: string; name: string; source: string; clean: boolean; bytes: Uint8Array }
+  | { status: "error"; path: string; name: string; message: string; bytes?: Uint8Array }
+  | { status: "unsupported"; path: string; name: string; message: string }
+
+function isScriptName(name: string) {
+  const lower = name.toLowerCase()
+  return lower.endsWith(".o") || lower.endsWith(".pyo") || lower.endsWith(".pyc")
+}
+
+function downloadBlob(name: string, data: Uint8Array | string, type: string) {
+  const part = typeof data === "string" ? data : new Uint8Array(data)
+  const blob = new Blob([part as BlobPart], { type })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
 function filterTree(nodes: Node[], query: string): Node[] {
   const q = query.trim().toLowerCase()
   if (!q) return nodes
@@ -96,7 +122,7 @@ function TreeRow({
   selectedPath: string | null
   visibleCounts: Record<string, number>
   onToggle: (node: Node) => void
-  onSelect: (path: string) => void
+  onSelect: (path: string, name: string) => void
   onShowMore: (path: string) => void
 }) {
   const isDir = node.kind === "dir"
@@ -115,14 +141,14 @@ function TreeRow({
           isActive && "bg-accent text-accent-foreground"
         )}
         style={{ paddingLeft: 8 + level * 14 }}
-        onClick={() => (isDir ? onToggle(node) : onSelect(node.path))}
+        onClick={() => (isDir ? onToggle(node) : onSelect(node.path, node.name))}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault()
             if (isDir) onToggle(node)
-            else onSelect(node.path)
+            else onSelect(node.path, node.name)
           }
         }}
       >
@@ -169,7 +195,7 @@ function TreeRow({
           {hasMore && (
             <button
               type="button"
-              className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="sticky left-0 flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
               onClick={() => onShowMore(node.path)}
               title="Показать ещё"
             >
@@ -193,6 +219,8 @@ export default function App() {
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [preview, setPreview] = useState<PreviewState>({ status: "idle" })
+  const previewReq = useRef(0)
 
   const visibleTree = useMemo(() => filterTree(tree, query), [tree, query])
   const rootCount = visibleCounts[""] ?? PAGE_SIZE
@@ -203,6 +231,7 @@ export default function App() {
     setBusy(true)
     setError(null)
     setSelectedPath(null)
+    setPreview({ status: "idle" })
     setExpanded(new Set())
     setVisibleCounts({})
     try {
@@ -218,6 +247,28 @@ export default function App() {
       setArchiveEntries(null)
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function onSelectFile(path: string, name: string) {
+    setSelectedPath(path)
+    if (!isScriptName(name)) {
+      setPreview({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты (.o/.pyo/.pyc)." })
+      return
+    }
+
+    const req = ++previewReq.current
+    setPreview({ status: "loading", path, name })
+    let bytes: Uint8Array | undefined
+    try {
+      bytes = await readFile(path)
+      const result = await decompileScript(bytes)
+      if (previewReq.current !== req) return
+      setPreview({ status: "ready", path, name, source: result.source, clean: result.clean, bytes })
+    } catch (e) {
+      if (previewReq.current !== req) return
+      const message = e instanceof Error ? e.message : String(e)
+      setPreview({ status: "error", path, name, message, bytes })
     }
   }
 
@@ -318,14 +369,14 @@ export default function App() {
                     selectedPath={selectedPath}
                     visibleCounts={visibleCounts}
                     onToggle={(n) => void toggle(n)}
-                    onSelect={setSelectedPath}
+                    onSelect={(path, name) => void onSelectFile(path, name)}
                     onShowMore={showMore}
                   />
                 ))}
                 {hasMoreRoot && (
                   <button
                     type="button"
-                    className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="sticky left-0 flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
                     onClick={() => showMore("")}
                     title="Показать ещё"
                   >
@@ -340,22 +391,92 @@ export default function App() {
           </aside>
 
           <section className="flex min-w-0 flex-1 flex-col">
-            <div className="flex h-10 shrink-0 items-center border-b px-4 text-sm text-muted-foreground">
-              {selectedPath ? <span className="truncate">{selectedPath}</span> : <span>Превью файла</span>}
+            <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b px-4 text-sm">
+              <div className="min-w-0 truncate text-muted-foreground">
+                {selectedPath ? selectedPath : "Превью файла"}
+              </div>
+              {preview.status === "ready" && (
+                <div className="flex shrink-0 items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => downloadBlob(preview.name, preview.bytes, "application/octet-stream")}
+                  >
+                    <Download className="size-4" />
+                    Скачать байткод
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const base = preview.name.replace(/\.(o|pyo|pyc)$/i, "")
+                      downloadBlob(base + ".py", preview.source, "text/x-python;charset=utf-8")
+                    }}
+                  >
+                    <Download className="size-4" />
+                    Скачать исходник
+                  </Button>
+                </div>
+              )}
             </div>
 
-            <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-              <div className="text-center text-sm text-muted-foreground">
-                <div className="mb-2 text-foreground/80">Область превью</div>
-                <div>
-                  {archiveName
-                    ? "Файл выбран в дереве. Просмотр содержимого пока не подключён."
-                    : "Откройте .pg архив, чтобы увидеть содержимое."}
+            <div className="min-h-0 flex-1 overflow-hidden">
+              {preview.status === "idle" && (
+                <div className="flex h-full items-center justify-center p-6">
+                  <div className="text-center text-sm text-muted-foreground">
+                    <div className="mb-2 text-foreground/80">Область превью</div>
+                    <div>
+                      {archiveName
+                        ? "Выберите .o/.pyo файл в дереве — покажу декомпилированный исходник."
+                        : "Откройте .pg архив, чтобы увидеть содержимое."}
+                    </div>
+                    {archiveEntries != null && (
+                      <div className="mt-2 text-xs text-muted-foreground">Записей в TOC: {archiveEntries}</div>
+                    )}
+                  </div>
                 </div>
-                {archiveEntries != null && (
-                  <div className="mt-2 text-xs text-muted-foreground">Записей в TOC: {archiveEntries}</div>
-                )}
-              </div>
+              )}
+
+              {preview.status === "loading" && (
+                <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>Декомпилирую {preview.name}...</span>
+                </div>
+              )}
+
+              {preview.status === "unsupported" && (
+                <div className="flex h-full items-center justify-center p-6">
+                  <div className="text-center text-sm text-muted-foreground">
+                    <div className="mb-1 text-foreground/80">{preview.name}</div>
+                    <div>{preview.message}</div>
+                  </div>
+                </div>
+              )}
+
+              {preview.status === "error" && (
+                <div className="flex h-full items-center justify-center p-6">
+                  <div className="max-w-2xl text-center text-sm">
+                    <div className="mb-2 text-foreground/80">{preview.name}</div>
+                    <div className="rounded-md border border-red-900/40 bg-red-950/20 px-3 py-2 text-red-300">
+                      {preview.message}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {preview.status === "ready" && (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">
+                    Декомпилированный вид (исходный файл: {preview.name})
+                    {!preview.clean ? " — декомпиляция неполная (clean=false)" : ""}
+                  </div>
+                  <ScrollArea className="min-h-0 flex-1">
+                    <pre className="p-4 text-[12px] leading-5 whitespace-pre-wrap break-words font-mono">
+                      <code>{preview.source}</code>
+                    </pre>
+                  </ScrollArea>
+                </div>
+              )}
             </div>
           </section>
         </main>
