@@ -15,7 +15,8 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { decompileScript, listDir, openArchive, readFile, type PgEntry } from "@/lib/pg"
+import { listDir, openArchive, readFile, type PgEntry } from "@/lib/pg"
+import { cancelDecompile, decompileInWorker } from "@/lib/decompile-worker"
 import { cn } from "@/lib/utils"
 
 const PAGE_SIZE = 50
@@ -195,7 +196,7 @@ function TreeRow({
           {hasMore && (
             <button
               type="button"
-              className="sticky left-0 flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
               onClick={() => onShowMore(node.path)}
               title="Показать ещё"
             >
@@ -221,6 +222,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" })
   const previewReq = useRef(0)
+  const previewRef = useRef<PreviewState>({ status: "idle" })
+  function setPreviewState(next: PreviewState) {
+    previewRef.current = next
+    setPreview(next)
+  }
 
   const visibleTree = useMemo(() => filterTree(tree, query), [tree, query])
   const rootCount = visibleCounts[""] ?? PAGE_SIZE
@@ -228,10 +234,11 @@ export default function App() {
   const hasMoreRoot = visibleTree.length > rootCount
 
   async function onOpenFile(file: File) {
+    cancelDecompile()
     setBusy(true)
     setError(null)
     setSelectedPath(null)
-    setPreview({ status: "idle" })
+    setPreviewState({ status: "idle" })
     setExpanded(new Set())
     setVisibleCounts({})
     try {
@@ -251,24 +258,35 @@ export default function App() {
   }
 
   async function onSelectFile(path: string, name: string) {
+    cancelDecompile()
     setSelectedPath(path)
     if (!isScriptName(name)) {
-      setPreview({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты (.o/.pyo/.pyc)." })
+      setPreviewState({ status: "unsupported", path, name, message: "Пока поддержаны только скрипты (.o/.pyo/.pyc)." })
       return
     }
 
     const req = ++previewReq.current
-    setPreview({ status: "loading", path, name })
+    setPreviewState({ status: "loading", path, name })
     let bytes: Uint8Array | undefined
     try {
       bytes = await readFile(path)
-      const result = await decompileScript(bytes)
       if (previewReq.current !== req) return
-      setPreview({ status: "ready", path, name, source: result.source, clean: result.clean, bytes })
+      const result = await decompileInWorker(bytes)
+      if (previewReq.current !== req) return
+      setPreviewState({ status: "ready", path, name, source: result.source, clean: result.clean, bytes })
     } catch (e) {
       if (previewReq.current !== req) return
       const message = e instanceof Error ? e.message : String(e)
-      setPreview({ status: "error", path, name, message, bytes })
+      setPreviewState({ status: "error", path, name, message, bytes })
+    }
+  }
+
+  function onCancelDecompile() {
+    cancelDecompile()
+    const cur = previewRef.current
+    if (cur.status === "loading") {
+      previewReq.current++
+      setPreviewState({ status: "error", path: cur.path, name: cur.name, message: "Декомпиляция отменена." })
     }
   }
 
@@ -353,7 +371,7 @@ export default function App() {
             </div>
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="p-1">
+              <div className="overflow-x-hidden p-1">
                 {error && <div className="px-2 py-2 text-sm text-red-400">{error}</div>}
                 {!archiveName && !error && (
                   <div className="px-3 py-6 text-center text-sm text-muted-foreground">
@@ -376,7 +394,7 @@ export default function App() {
                 {hasMoreRoot && (
                   <button
                     type="button"
-                    className="sticky left-0 flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
                     onClick={() => showMore("")}
                     title="Показать ещё"
                   >
@@ -438,9 +456,12 @@ export default function App() {
               )}
 
               {preview.status === "loading" && (
-                <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+                <div className="flex h-full items-center justify-center gap-3 text-sm text-muted-foreground">
                   <Loader2 className="size-4 animate-spin" />
                   <span>Декомпилирую {preview.name}...</span>
+                  <Button variant="outline" size="sm" onClick={onCancelDecompile}>
+                    Отменить
+                  </Button>
                 </div>
               )}
 
