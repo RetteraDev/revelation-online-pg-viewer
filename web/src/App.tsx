@@ -356,7 +356,7 @@ export default function App() {
         </header>
 
         <main className="flex min-h-0 flex-1 overflow-hidden">
-          <aside className="flex w-72 shrink-0 flex-col border-r">
+          <aside className="flex w-[24rem] shrink-0 flex-col border-r">
             <div className="flex h-10 shrink-0 items-center border-b px-2">
               <div className="relative w-full">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
