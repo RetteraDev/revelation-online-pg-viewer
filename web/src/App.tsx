@@ -138,7 +138,7 @@ function TreeRow({
     <div>
       <div
         className={cn(
-          "group flex h-8 items-center gap-1 rounded-sm px-2 text-[13px] hover:bg-accent",
+          "group flex h-8 w-full min-w-0 items-center gap-1 overflow-hidden rounded-sm px-2 text-[13px] hover:bg-accent",
           isActive && "bg-accent text-accent-foreground"
         )}
         style={{ paddingLeft: 8 + level * 14 }}
@@ -223,6 +223,7 @@ export default function App() {
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" })
   const previewReq = useRef(0)
   const previewRef = useRef<PreviewState>({ status: "idle" })
+  const decompileCache = useRef<Map<string, { source: string; clean: boolean; bytes: Uint8Array }>>(new Map())
   function setPreviewState(next: PreviewState) {
     previewRef.current = next
     setPreview(next)
@@ -235,6 +236,7 @@ export default function App() {
 
   async function onOpenFile(file: File) {
     cancelDecompile()
+    decompileCache.current.clear()
     setBusy(true)
     setError(null)
     setSelectedPath(null)
@@ -257,7 +259,9 @@ export default function App() {
     }
   }
 
-  async function onSelectFile(path: string, name: string) {
+  const CACHE_MIN_BYTES = 256 * 1024
+
+  async function onSelectFile(path: string, name: string, force = false) {
     cancelDecompile()
     setSelectedPath(path)
     if (!isScriptName(name)) {
@@ -271,8 +275,21 @@ export default function App() {
     try {
       bytes = await readFile(path)
       if (previewReq.current !== req) return
+
+      const canCache = bytes.length > CACHE_MIN_BYTES
+      if (!force && canCache) {
+        const cached = decompileCache.current.get(path)
+        if (cached) {
+          setPreviewState({ status: "ready", path, name, source: cached.source, clean: cached.clean, bytes: cached.bytes })
+          return
+        }
+      }
+
       const result = await decompileInWorker(bytes)
       if (previewReq.current !== req) return
+      if (bytes.length > CACHE_MIN_BYTES) {
+        decompileCache.current.set(path, { source: result.source, clean: result.clean, bytes })
+      }
       setPreviewState({ status: "ready", path, name, source: result.source, clean: result.clean, bytes })
     } catch (e) {
       if (previewReq.current !== req) return
@@ -371,7 +388,7 @@ export default function App() {
             </div>
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="overflow-x-hidden p-1">
+              <div className="w-full overflow-x-hidden p-1">
                 {error && <div className="px-2 py-2 text-sm text-red-400">{error}</div>}
                 {!archiveName && !error && (
                   <div className="px-3 py-6 text-center text-sm text-muted-foreground">
@@ -413,27 +430,38 @@ export default function App() {
               <div className="min-w-0 truncate text-muted-foreground">
                 {selectedPath ? selectedPath : "Превью файла"}
               </div>
-              {preview.status === "ready" && (
+              {(preview.status === "ready" || preview.status === "error") && isScriptName(preview.name) && (
                 <div className="flex shrink-0 items-center gap-2">
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => downloadBlob(preview.name, preview.bytes, "application/octet-stream")}
+                    onClick={() => void onSelectFile(preview.path, preview.name, true)}
                   >
-                    <Download className="size-4" />
-                    Скачать байткод
+                    Повторить декомпиляцию
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      const base = preview.name.replace(/\.(o|pyo|pyc)$/i, "")
-                      downloadBlob(base + ".py", preview.source, "text/x-python;charset=utf-8")
-                    }}
-                  >
-                    <Download className="size-4" />
-                    Скачать исходник
-                  </Button>
+                  {preview.bytes && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => downloadBlob(preview.name, preview.bytes!, "application/octet-stream")}
+                    >
+                      <Download className="size-4" />
+                      Скачать байткод
+                    </Button>
+                  )}
+                  {preview.status === "ready" && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const base = preview.name.replace(/\.(o|pyo|pyc)$/i, "")
+                        downloadBlob(base + ".py", preview.source, "text/x-python;charset=utf-8")
+                      }}
+                    >
+                      <Download className="size-4" />
+                      Скачать исходник
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
