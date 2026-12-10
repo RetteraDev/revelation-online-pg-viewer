@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
@@ -127,15 +127,34 @@ function downloadBlob(name: string, data: Uint8Array | string, type: string) {
   URL.revokeObjectURL(url)
 }
 
-function filterTree(nodes: Node[], query: string): Node[] {
-  const q = query.trim().toLowerCase()
-  if (!q) return nodes
+function makeNameMatcher(query: string): (name: string) => boolean {
+  const q = query.trim()
+  if (!q) return () => true
+
+  // Как в проводнике Windows: обычный текст = поиск по подстроке, * и ? = маска.
+  if (/[*?]/.test(q)) {
+    const escaped = q.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
+    try {
+      const re = new RegExp(`^${escaped}$`, "i")
+      return (name) => re.test(name)
+    } catch {
+      const lower = q.toLowerCase()
+      return (name) => name.toLowerCase().includes(lower)
+    }
+  }
+
+  const lower = q.toLowerCase()
+  return (name) => name.toLowerCase().includes(lower)
+}
+
+function filterTree(nodes: Node[], matcher: (name: string) => boolean, active: boolean): Node[] {
+  if (!active) return nodes
   const out: Node[] = []
   for (const node of nodes) {
     if (node.kind === "dir") {
-      const children = filterTree(node.children ?? [], query)
-      if (node.name.toLowerCase().includes(q) || children.length > 0) out.push({ ...node, children })
-    } else if (node.name.toLowerCase().includes(q)) {
+      const children = filterTree(node.children ?? [], matcher, active)
+      if (matcher(node.name) || children.length > 0) out.push({ ...node, children })
+    } else if (matcher(node.name)) {
       out.push(node)
     }
   }
@@ -148,6 +167,17 @@ function updateNode(nodes: Node[], path: string, updater: (n: Node) => Node): No
     if (n.children) return { ...n, children: updateNode(n.children, path, updater) }
     return n
   })
+}
+
+function findNode(nodes: Node[], path: string): Node | null {
+  for (const n of nodes) {
+    if (n.path === path) return n
+    if (n.children) {
+      const found = findNode(n.children, path)
+      if (found) return found
+    }
+  }
+  return null
 }
 
 function TreeRow({
@@ -180,6 +210,7 @@ function TreeRow({
   return (
     <div>
       <div
+        data-tree-path={node.path}
         className={cn(
           "group flex h-8 w-full min-w-0 items-center gap-1 overflow-hidden rounded-sm px-2 text-[13px] hover:bg-accent",
           isActive && "bg-accent text-accent-foreground"
@@ -264,10 +295,16 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" })
+  const treeRef = useRef<Node[]>([])
+  const selectedPathRef = useRef<string | null>(null)
   const previewReq = useRef(0)
   const previewRef = useRef<PreviewState>({ status: "idle" })
   const decompileCache = useRef<Map<string, { source: string; clean: boolean; bytes: Uint8Array }>>(new Map())
   const objectUrlRef = useRef<string | null>(null)
+  const indexRef = useRef<Node[] | null>(null)
+  const indexCancelRef = useRef(0)
+  const [indexStatus, setIndexStatus] = useState<"idle" | "building" | "ready">("idle")
+  const [indexCount, setIndexCount] = useState(0)
 
   function clearObjectUrl() {
     if (objectUrlRef.current && objectUrlRef.current.startsWith("blob:")) {
@@ -292,7 +329,94 @@ export default function App() {
     setPreview(next)
   }
 
-  const visibleTree = useMemo(() => filterTree(tree, query), [tree, query])
+  useEffect(() => {
+    treeRef.current = tree
+  }, [tree])
+
+  useEffect(() => {
+    selectedPathRef.current = selectedPath
+  }, [selectedPath])
+
+  async function revealPath(targetPath: string) {
+    const sep = targetPath.includes("\\") ? "\\" : "/"
+    const parts = targetPath.split(/[\\/]/).filter(Boolean)
+    if (parts.length === 0) return
+    const dirPaths: string[] = []
+    for (let i = 0; i < parts.length - 1; i++) dirPaths.push(parts.slice(0, i + 1).join(sep))
+
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      for (const d of dirPaths) next.add(d)
+      return next
+    })
+
+    const ensureVisible = (parentPath: string, childPath: string, treeNow: Node[]) => {
+      const siblings = parentPath === "" ? treeNow : (findNode(treeNow, parentPath)?.children ?? [])
+      const idx = siblings.findIndex((n) => n.path === childPath)
+      if (idx < 0) return
+      const needed = Math.floor(idx / PAGE_SIZE) * PAGE_SIZE + PAGE_SIZE
+      setVisibleCounts((prev) => {
+        const cur = prev[parentPath] ?? PAGE_SIZE
+        return cur >= needed ? prev : { ...prev, [parentPath]: needed }
+      })
+    }
+
+    let currentTree = treeRef.current
+    ensureVisible("", dirPaths[0] ?? targetPath, currentTree)
+
+    for (let i = 0; i < dirPaths.length; i++) {
+      const dir = dirPaths[i]
+      const node = findNode(currentTree, dir)
+      if (!node) break
+      if (!node.loaded) {
+        setTree((prev) => updateNode(prev, dir, (n) => ({ ...n, loading: true, error: undefined })))
+        try {
+          const children = sortNodes((await listDir(dir)).map(toNode))
+          currentTree = updateNode(currentTree, dir, (n) => ({ ...n, children, loaded: true, loading: false, error: undefined }))
+          setTree((prev) => updateNode(prev, dir, (n) => ({ ...n, children, loaded: true, loading: false, error: undefined })))
+        } catch (e) {
+          setTree((prev) => updateNode(prev, dir, (n) => ({ ...n, loading: false })))
+          break
+        }
+      }
+      const childPath = i + 1 < dirPaths.length ? dirPaths[i + 1] : targetPath
+      ensureVisible(dir, childPath, currentTree)
+    }
+
+    if (dirPaths.length === 0) ensureVisible("", targetPath, currentTree)
+
+    const scroll = (tries = 0) => {
+      const el = document.querySelector(`[data-tree-path="${CSS.escape(targetPath)}"]`) as HTMLElement | null
+      if (el) {
+        el.scrollIntoView({ block: "center" })
+        const vp = el.closest("[data-slot='scroll-area-viewport']") as HTMLElement | null
+        if (vp) {
+          const er = el.getBoundingClientRect()
+          const vr = vp.getBoundingClientRect()
+          vp.scrollTop += er.top - vr.top - vr.height / 2 + er.height / 2
+        }
+        return
+      }
+      if (tries < 20) setTimeout(() => scroll(tries + 1), 60)
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => scroll()))
+  }
+
+  const qTrimmed = query.trim()
+  const nameMatcher = useMemo(() => makeNameMatcher(query), [query])
+  const visibleTree = useMemo(() => filterTree(tree, nameMatcher, qTrimmed.length > 0), [tree, nameMatcher, qTrimmed])
+  const searchResults = useMemo(() => {
+    if (!qTrimmed) return null
+    const source = indexRef.current
+    if (!source) return null
+    const matched = source.filter((n) => nameMatcher(n.name))
+    matched.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1
+      return a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" })
+    })
+    return matched.slice(0, 2000)
+  }, [qTrimmed, nameMatcher, indexStatus, indexCount])
+
   const rootCount = visibleCounts[""] ?? PAGE_SIZE
   const visibleRoot = visibleTree.slice(0, rootCount)
   const hasMoreRoot = visibleTree.length > rootCount
@@ -300,6 +424,10 @@ export default function App() {
   async function onOpenFile(file: File) {
     cancelDecompile()
     decompileCache.current.clear()
+    indexCancelRef.current++
+    indexRef.current = null
+    setIndexStatus("idle")
+    setIndexCount(0)
     setBusy(true)
     setError(null)
     setSelectedPath(null)
@@ -321,6 +449,64 @@ export default function App() {
       setBusy(false)
     }
   }
+
+  async function buildIndex(token: number) {
+    setIndexStatus("building")
+    setIndexCount(0)
+    const out: Node[] = []
+    const pending: string[] = [""]
+    let active = 0
+
+    await new Promise<void>((resolve) => {
+      const pump = () => {
+        if (indexCancelRef.current !== token) {
+          resolve()
+          return
+        }
+        while (active < 6 && pending.length > 0) {
+          const dir = pending.shift()!
+          active++
+          void listDir(dir)
+            .then((entries) => {
+              if (indexCancelRef.current !== token) return
+              for (const e of entries) {
+                const n = toNode(e)
+                out.push(n)
+                if (e.is_dir) pending.push(e.path)
+              }
+              if (out.length % 500 === 0) setIndexCount(out.length)
+            })
+            .catch(() => {
+              // пропускаем проблемные папки, чтобы поиск всё равно работал
+            })
+            .finally(() => {
+              active--
+              if (indexCancelRef.current !== token) {
+                resolve()
+                return
+              }
+              if (active === 0 && pending.length === 0) resolve()
+              else pump()
+            })
+        }
+        if (active === 0 && pending.length === 0) resolve()
+      }
+      pump()
+    })
+
+    if (indexCancelRef.current !== token) return
+    indexRef.current = out
+    setIndexCount(out.length)
+    setIndexStatus("ready")
+  }
+
+  useEffect(() => {
+    if (!archiveName) return
+    if (!query.trim()) return
+    if (indexRef.current || indexStatus === "building") return
+    const token = ++indexCancelRef.current
+    void buildIndex(token)
+  }, [archiveName, query, indexStatus])
 
   const CACHE_MIN_BYTES = 256 * 1024
 
@@ -482,8 +668,15 @@ export default function App() {
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Поиск файлов..."
+                  onChange={(e) => {
+                    const next = e.target.value
+                    const wasSearching = query.trim().length > 0
+                    setQuery(next)
+                    if (wasSearching && !next.trim() && selectedPathRef.current) {
+                      void revealPath(selectedPathRef.current)
+                    }
+                  }}
+                  placeholder="Поиск (как в проводнике, *.dds)..."
                   className="h-8 pl-8 text-[13px]"
                   disabled={!archiveName}
                 />
@@ -498,31 +691,129 @@ export default function App() {
                     Откройте `.pg` архив
                   </div>
                 )}
-                {visibleRoot.map((node) => (
-                  <TreeRow
-                    key={node.path}
-                    node={node}
-                    level={0}
-                    expanded={expanded}
-                    selectedPath={selectedPath}
-                    visibleCounts={visibleCounts}
-                    onToggle={(n) => void toggle(n)}
-                    onSelect={(path, name) => void onSelectFile(path, name)}
-                    onShowMore={showMore}
-                  />
-                ))}
-                {hasMoreRoot && (
-                  <button
-                    type="button"
-                    className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    onClick={() => showMore("")}
-                    title="Показать ещё"
-                  >
-                    <Ellipsis className="size-4" />
-                  </button>
-                )}
-                {archiveName && visibleTree.length === 0 && !error && (
-                  <div className="px-3 py-6 text-center text-sm text-muted-foreground">Ничего не найдено</div>
+
+                {qTrimmed ? (
+                  <>
+                    {indexStatus === "building" && (
+                      <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        <span>Индексирую архив для поиска... {indexCount > 0 ? `(${indexCount})` : ""}</span>
+                      </div>
+                    )}
+                    {searchResults ? (
+                      <>
+                        <div className="px-2 py-1 text-[11px] text-muted-foreground">
+                          Найдено: {searchResults.length}{searchResults.length >= 2000 ? "+" : ""}
+                        </div>
+                        {searchResults.slice(0, visibleCounts["__search__"] ?? PAGE_SIZE).map((node) => (
+                          <div
+                            key={node.path}
+                            className={cn(
+                              "group flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-[13px] hover:bg-accent",
+                              selectedPath === node.path && "bg-accent text-accent-foreground"
+                            )}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => {
+                              if (node.kind === "file") void onSelectFile(node.path, node.name)
+                            }}
+                            onKeyDown={(e) => {
+                              if ((e.key === "Enter" || e.key === " ") && node.kind === "file") {
+                                e.preventDefault()
+                                void onSelectFile(node.path, node.name)
+                              }
+                            }}
+                            title={node.path}
+                          >
+                            <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+                              {node.kind === "dir" ? <Folder className="size-4" /> : <FileCode2 className="size-4" />}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <div className="truncate">{node.name}</div>
+                              <div className="truncate text-[11px] text-muted-foreground">{node.path}</div>
+                            </span>
+                            {node.kind === "file" && (
+                              <span className="ml-2 shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                                {formatSize(node.size, node.kind)}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                        {searchResults.length > (visibleCounts["__search__"] ?? PAGE_SIZE) && (
+                          <button
+                            type="button"
+                            className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+                            onClick={() => showMore("__search__")}
+                            title="Показать ещё"
+                          >
+                            <Ellipsis className="size-4" />
+                          </button>
+                        )}
+                        {searchResults.length === 0 && indexStatus === "ready" && (
+                          <div className="px-3 py-6 text-center text-sm text-muted-foreground">Ничего не найдено</div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {/* Пока индекс строится — показываем фильтр по уже загруженным папкам */}
+                        {visibleRoot.map((node) => (
+                          <TreeRow
+                            key={node.path}
+                            node={node}
+                            level={0}
+                            expanded={expanded}
+                            selectedPath={selectedPath}
+                            visibleCounts={visibleCounts}
+                            onToggle={(n) => void toggle(n)}
+                            onSelect={(path, name) => void onSelectFile(path, name)}
+                            onShowMore={showMore}
+                          />
+                        ))}
+                        {hasMoreRoot && (
+                          <button
+                            type="button"
+                            className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+                            onClick={() => showMore("")}
+                            title="Показать ещё"
+                          >
+                            <Ellipsis className="size-4" />
+                          </button>
+                        )}
+                        {archiveName && visibleTree.length === 0 && indexStatus !== "building" && !error && (
+                          <div className="px-3 py-6 text-center text-sm text-muted-foreground">Ничего не найдено</div>
+                        )}
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {visibleRoot.map((node) => (
+                      <TreeRow
+                        key={node.path}
+                        node={node}
+                        level={0}
+                        expanded={expanded}
+                        selectedPath={selectedPath}
+                        visibleCounts={visibleCounts}
+                        onToggle={(n) => void toggle(n)}
+                        onSelect={(path, name) => void onSelectFile(path, name)}
+                        onShowMore={showMore}
+                      />
+                    ))}
+                    {hasMoreRoot && (
+                      <button
+                        type="button"
+                        className="flex h-8 w-full items-center justify-center rounded-sm px-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        onClick={() => showMore("")}
+                        title="Показать ещё"
+                      >
+                        <Ellipsis className="size-4" />
+                      </button>
+                    )}
+                    {archiveName && visibleTree.length === 0 && !error && (
+                      <div className="px-3 py-6 text-center text-sm text-muted-foreground">Ничего не найдено</div>
+                    )}
+                  </>
                 )}
               </div>
             </ScrollArea>
