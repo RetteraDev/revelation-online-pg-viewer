@@ -363,6 +363,11 @@ export function getArchiveNameByIndex(index: number): string | null {
   return vfsNames[index] || null;
 }
 
+/** Archive family base names, e.g. "char", "env", "system" (used to normalize resource paths). */
+export function getArchiveFamilyBaseNames(): string[] {
+  return families.map((f) => f.name.toLowerCase());
+}
+
 export async function decompileScript(bytes: Uint8Array): Promise<DecompileResult> {
   await ensureWasm();
   return decompile_script(bytes) as DecompileResult;

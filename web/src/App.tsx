@@ -12,7 +12,10 @@ import {
   Search,
 } from "lucide-react"
 import { listDir, openGameFolder, readFileResolved, type PgEntry } from "@/lib/pg"
+import { ddsToDataUrl } from "@/lib/dds"
+import { loadModelPreview, type LoadedModel } from "@/lib/modelLoader"
 import { buildChildrenMap } from "@/lib/pgTree"
+import ModelViewer from "@/components/ModelViewer"
 import {
   loadIndexCache,
   saveIndexCache,
@@ -41,15 +44,15 @@ type Node = {
 
 type PreviewState =
   | { status: "idle" }
-  | { status: "loading"; path: string; name: string }
+  | { status: "loading"; path: string; name: string; note?: string }
   | { status: "script"; path: string; name: string; source: string; clean: boolean; bytes: Uint8Array; sourceArchive?: string }
   | { status: "image"; path: string; name: string; url: string; bytes: Uint8Array; sourceArchive?: string }
   | { status: "audio"; path: string; name: string; url: string; bytes: Uint8Array; sourceArchive?: string; note?: string }
   | { status: "video"; path: string; name: string; url: string; bytes: Uint8Array; sourceArchive?: string; note?: string }
   | { status: "text"; path: string; name: string; text: string; bytes: Uint8Array; sourceArchive?: string }
-  | { status: "model"; path: string; name: string; text: string; bytes: Uint8Array; sourceArchive?: string; note?: string }
+  | { status: "model"; path: string; name: string; model: LoadedModel; bytes: Uint8Array; sourceArchive?: string }
   | { status: "unsupported"; path: string; name: string; message: string; bytes?: Uint8Array; sourceArchive?: string }
-  | { status: "error"; path: string; name: string; message: string; bytes?: Uint8Array }
+  | { status: "error"; path: string; name: string; message: string; bytes?: Uint8Array; sourceArchive?: string }
 
 const PAGE_SIZE = 200
 
@@ -96,7 +99,7 @@ function isTextName(name: string) {
 }
 function isModelName(name: string) {
   const lower = name.toLowerCase()
-  return [".srt", ".geom", ".mesh", ".skeleton", ".model"].some((ext) => lower.endsWith(ext))
+  return [".model", ".visual", ".primitives", ".srt", ".geom", ".mesh", ".skeleton"].some((ext) => lower.endsWith(ext))
 }
 function imageMime(name: string): string {
   const lower = name.toLowerCase()
@@ -575,8 +578,30 @@ export default function App() {
         return
       }
       if (isModelName(name)) {
-        const text = `Model: ${name}\nBytes: ${bytes.length}\nSource archive: ${sourceArchive}\nPath: ${innerPathOf(path)}\n\n(3D preview будет добавлен позже; файл читается корректно и готов для импорта.)`
-        setPreviewState({ status: "model", path, name, text, bytes, sourceArchive })
+        setPreviewState({ status: "loading", path, name, note: "Подготовка 3D-модели..." })
+        try {
+          const model = await loadModelPreview({
+            innerPath: innerPathOf(path),
+            fileName: name,
+            bytes,
+            sourceArchive,
+            onProgress: (note) => {
+              if (previewReq.current === req) setPreviewState({ status: "loading", path, name, note })
+            },
+          })
+          if (previewReq.current !== req) return
+          setPreviewState({ status: "model", path, name, model, bytes, sourceArchive })
+        } catch (e) {
+          if (previewReq.current !== req) return
+          setPreviewState({
+            status: "error",
+            path,
+            name,
+            message: e instanceof Error ? e.message : String(e),
+            bytes,
+            sourceArchive,
+          })
+        }
         return
       }
       if (isScriptName(name)) {
@@ -826,7 +851,7 @@ export default function App() {
               )}
               {preview.status === "loading" && (
                 <div className="flex h-full items-center justify-center gap-2 p-6 text-sm text-muted-foreground">
-                  <Loader2 className="size-4 animate-spin" /> Чтение файла...
+                  <Loader2 className="size-4 animate-spin" /> {preview.note ?? "Чтение файла..."}
                 </div>
               )}
               {preview.status === "unsupported" && (
@@ -850,8 +875,15 @@ export default function App() {
               )}
               {preview.status === "model" && (
                 <div className="flex h-full min-h-0 flex-col">
-                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">Модель: {preview.name}</div>
-                  <ScrollArea className="min-h-0 flex-1"><pre className="p-4 text-[12px] leading-5 whitespace-pre-wrap break-words font-mono"><code>{preview.text}</code></pre></ScrollArea>
+                  <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
+                    <span>Модель: {preview.name}</span>
+                    {preview.model.visualPath && (
+                      <span className="truncate text-muted-foreground/70">· {preview.model.visualPath}</span>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1">
+                    <ModelViewer model={preview.model} />
+                  </div>
                 </div>
               )}
               {preview.status === "image" && (
@@ -884,108 +916,6 @@ export default function App() {
       </div>
     </div>
   )
-}
-
-function ddsToDataUrl(bytes: Uint8Array): string {
-  // Minimal DDS (DXT1/DXT5/uncompressed RGBA) decoder for preview.
-  // Falls back to throwing if unsupported.
-  if (bytes.length < 128) throw new Error("DDS too small")
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const magic = dv.getUint32(0, true)
-  if (magic !== 0x20534444) throw new Error("Not a DDS")
-  const height = dv.getUint32(12, true)
-  const width = dv.getUint32(16, true)
-  const pfFlags = dv.getUint32(80, true)
-  const fourCC = String.fromCharCode(bytes[84], bytes[85], bytes[86], bytes[87])
-  const hasFourCC = (pfFlags & 0x4) !== 0
-  const isRGBA = (pfFlags & 0x41) === 0x41 // DDPF_RGB | DDPF_ALPHAPIXELS
-
-  let rgba: Uint8ClampedArray
-  let offset = 128
-  // DX10 header
-  if (hasFourCC && fourCC === "DX10") offset += 20
-
-  if (hasFourCC && (fourCC === "DXT1" || fourCC === "DXT5" || fourCC === "DXT3")) {
-    const blockSize = fourCC === "DXT1" ? 8 : 16
-    rgba = new Uint8ClampedArray(width * height * 4)
-    for (let y = 0; y < height; y += 4) {
-      for (let x = 0; x < width; x += 4) {
-        if (offset + blockSize > bytes.length) break
-        const c0 = dv.getUint16(offset, true)
-        const c1 = dv.getUint16(offset + 2, true)
-        const colors: [number, number, number, number][] = []
-        const rgb565 = (c: number): [number, number, number] => {
-          const r = ((c >> 11) & 0x1f) * 255 / 31
-          const g = ((c >> 5) & 0x3f) * 255 / 63
-          const b = (c & 0x1f) * 255 / 31
-          return [r, g, b]
-        }
-        const [r0,g0,b0] = rgb565(c0); const [r1,g1,b1] = rgb565(c1)
-        colors.push([r0,g0,b0,255]); colors.push([r1,g1,b1,255])
-        if (c0 > c1 || fourCC !== "DXT1") {
-          colors.push([(2*r0+r1)/3,(2*g0+g1)/3,(2*b0+b1)/3,255])
-          colors.push([(r0+2*r1)/3,(g0+2*g1)/3,(b0+2*b1)/3,255])
-        } else {
-          colors.push([(r0+r1)/2,(g0+g1)/2,(b0+b1)/2,255])
-          colors.push([0,0,0,0])
-        }
-        let colorBits = dv.getUint32(offset + 4, true)
-        let alphaBits = 0n
-        if (fourCC === "DXT5") {
-          const a0 = bytes[offset + 8]; const a1 = bytes[offset + 9]
-          alphaBits = BigInt(dv.getUint32(offset + 10, true)) | (BigInt(dv.getUint16(offset + 14, true)) << 32n)
-          const alphas: number[] = [a0,a1]
-          if (a0 > a1) { for (let i=1;i<=6;i++) alphas.push(((7-i)*a0 + i*a1)/7) }
-          else { for (let i=1;i<=4;i++) alphas.push(((5-i)*a0 + i*a1)/5); alphas.push(0); alphas.push(255) }
-          for (let py=0; py<4; py++) for (let px=0; px<4; px++) {
-            const idx = py*4+px
-            const ai = Number((alphaBits >> BigInt(3*idx)) & 7n)
-            const ci = (colorBits >> (2*idx)) & 3
-            const yy=y+py, xx=x+px
-            if (yy>=height||xx>=width) continue
-            const di=(yy*width+xx)*4
-            const c=colors[ci]; rgba[di]=c[0]; rgba[di+1]=c[1]; rgba[di+2]=c[2]; rgba[di+3]=alphas[ai]
-          }
-        } else {
-          // DXT1/DXT3 (simplified: DXT3 alpha ignored except DXT1 punchthrough)
-          for (let py=0; py<4; py++) for (let px=0; px<4; px++) {
-            const idx = py*4+px
-            const ci = (colorBits >> (2*idx)) & 3
-            const yy=y+py, xx=x+px
-            if (yy>=height||xx>=width) continue
-            const di=(yy*width+xx)*4
-            const c=colors[ci]; rgba[di]=c[0]; rgba[di+1]=c[1]; rgba[di+2]=c[2]; rgba[di+3]=c[3]
-          }
-        }
-        offset += blockSize
-      }
-    }
-  } else if (isRGBA) {
-    rgba = new Uint8ClampedArray(width * height * 4)
-    const rMask = dv.getUint32(84 + 4, true) || 0x00ff0000
-    const gMask = dv.getUint32(88 + 4, true) || 0x0000ff00
-    const bMask = dv.getUint32(92 + 4, true) || 0x000000ff
-    const aMask = dv.getUint32(96 + 4, true) || 0xff000000
-    const shift = (mask: number) => { if (!mask) return 0; let s=0; while(((mask>>s)&1)===0) s++; return s }
-    const rs=shift(rMask), gs=shift(gMask), bs=shift(bMask), as=shift(aMask)
-    const rsc=rMask?255/((rMask>>>rs)||1):1, gsc=gMask?255/((gMask>>>gs)||1):1, bsc=bMask?255/((bMask>>>bs)||1):1, asc=aMask?255/((aMask>>>as)||1):1
-    for (let i=0;i<width*height;i++) {
-      const p = dv.getUint32(offset + i*4, true)
-      rgba[i*4] = ((p & rMask) >>> rs) * rsc
-      rgba[i*4+1] = ((p & gMask) >>> gs) * gsc
-      rgba[i*4+2] = ((p & bMask) >>> bs) * bsc
-      rgba[i*4+3] = aMask ? ((p & aMask) >>> as) * asc : 255
-    }
-  } else {
-    throw new Error(`Unsupported DDS format (${hasFourCC ? fourCC : "no-fourcc"})`)
-  }
-
-  const canvas = document.createElement("canvas")
-  canvas.width = width; canvas.height = height
-  const ctx = canvas.getContext("2d")
-  if (!ctx) throw new Error("Canvas 2D unavailable")
-  ctx.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, width, height), 0, 0)
-  return canvas.toDataURL("image/png")
 }
 
 function downloadBlob(name: string, bytes: Uint8Array, mime: string) {
