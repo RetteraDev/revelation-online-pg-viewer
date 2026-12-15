@@ -269,6 +269,29 @@ impl PgArchive {
         self.build_dir_entries(&dir, names)
     }
 
+
+    /// Public helper: compute TOC key for a normalized archive path.
+    pub fn key_for_path(path: &str) -> (u32, u32) {
+        resource_key(path)
+    }
+
+    /// Returns true if a TOC key exists in this archive.
+    pub fn has_key(&self, key: (u32, u32)) -> bool {
+        self.key_index.contains_key(&key)
+    }
+
+    /// Returns (offset,size) for a TOC key if present.
+    pub fn entry_info_by_key(&self, key: (u32, u32)) -> Option<(u32, u32)> {
+        let idx = *self.key_index.get(&key)?;
+        let e = self.entries.get(idx)?;
+        Some((e.offset, e.size))
+    }
+
+    /// Iterate all TOC keys.
+    pub fn toc_keys(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.entries.iter().map(|e| e.key())
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let rel = normalize_file_path(path);
         let idx = self

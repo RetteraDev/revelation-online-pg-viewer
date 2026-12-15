@@ -1,4 +1,5 @@
 pub mod pg;
+pub mod vfs;
 #[cfg(feature = "py27")]
 pub mod py27;
 #[cfg(feature = "wasm")]

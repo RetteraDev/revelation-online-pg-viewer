@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+﻿import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
@@ -15,7 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { listDir, openArchive, readFile, type PgEntry } from "@/lib/pg"
+import { listDir, openGameFolder, readFile, type PgEntry } from "@/lib/pg"
 import { cancelDecompile, decompileInWorker } from "@/lib/decompile-worker"
 import { cn } from "@/lib/utils"
 import { ddsToDataUrl } from "@/lib/dds"
@@ -283,8 +283,9 @@ function TreeRow({
   )
 }
 
-export default function App() {
-  const inputRef = useRef<HTMLInputElement | null>(null)
+export default 
+function App() {
+  const folderInputRef = useRef<HTMLInputElement | null>(null)
   const [archiveName, setArchiveName] = useState<string | null>(null)
   const [archiveEntries, setArchiveEntries] = useState<number | null>(null)
   const [tree, setTree] = useState<Node[]>([])
@@ -421,7 +422,9 @@ export default function App() {
   const visibleRoot = visibleTree.slice(0, rootCount)
   const hasMoreRoot = visibleTree.length > rootCount
 
-  async function onOpenFile(file: File) {
+  async function onOpenFolder(files: FileList | File[]) {
+    const list = Array.from(files)
+    if (list.length === 0) return
     cancelDecompile()
     decompileCache.current.clear()
     indexCancelRef.current++
@@ -435,8 +438,9 @@ export default function App() {
     setExpanded(new Set())
     setVisibleCounts({})
     try {
-      const info = await openArchive(file)
-      setArchiveName(info.name)
+      const info = await openGameFolder(list)
+      const label = info.archives ? `${info.name} (${info.archives} archives)` : info.name
+      setArchiveName(label)
       setArchiveEntries(info.entries)
       const root = await listDir("")
       setTree(sortNodes(root.map(toNode)))
@@ -554,7 +558,7 @@ export default function App() {
     }
 
     if (!isScriptName(name)) {
-      setPreviewState({ status: "unsupported", path, name, message: "Для этого типа пока нет просмотрщика. Можно скачать файл." })
+      setPreviewState({ status: "unsupported", path, name, message: "Этот тип файла пока не поддерживается для предпросмотра. Можно скачать файл." })
       return
     }
 
@@ -644,19 +648,89 @@ export default function App() {
           </div>
           <div className="flex items-center gap-2">
             <input
-              ref={inputRef}
+              ref={(el) => {
+                folderInputRef.current = el
+                if (el) {
+                  el.setAttribute("webkitdirectory", "")
+                  el.setAttribute("directory", "")
+                }
+              }}
               type="file"
-              accept=".pg"
               className="hidden"
+              multiple
               onChange={(e) => {
-                const f = e.target.files?.[0]
+                const files = e.target.files
                 e.target.value = ""
-                if (f) void onOpenFile(f)
+                if (!files || files.length === 0) {
+                  setError("Папка не выбрана или браузер не вернул файлы.")
+                  return
+                }
+                console.log("[pg] selected files:", files.length)
+                setError(null)
+                void onOpenFolder(files)
               }}
             />
-            <Button variant="outline" size="sm" onClick={() => inputRef.current?.click()} disabled={busy}>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={async () => {
+                setError(null)
+                try {
+                  const picker = (window as any).showDirectoryPicker
+                  if (picker) {
+                    const dirHandle = await (window as any).showDirectoryPicker({ mode: "read" })
+                    setBusy(true)
+
+                    const collectPgFiles = async (rootHandle: any): Promise<File[]> => {
+                      const rootName = (rootHandle?.name || "").toLowerCase()
+                      const isRes = rootName === "res"
+                      const out: File[] = []
+                      const walk = async (handle: any, prefix: string, atRoot: boolean) => {
+                        // Support both entries() and values() across browser versions
+                        const iter = handle.entries ? handle.entries() : (async function* () {
+                          for await (const v of handle.values()) yield [v.name, v]
+                        })()
+                        for await (const [name, h] of iter as any) {
+                          const path = prefix ? `${prefix}/${name}` : name
+                          if (h.kind === "file") {
+                            if (/\.pg$/i.test(String(name))) {
+                              const file = await h.getFile()
+                              try { Object.defineProperty(file, "webkitRelativePath", { value: path, configurable: true }) } catch {}
+                              out.push(file)
+                            }
+                          } else if (h.kind === "directory") {
+                            const lower = String(name).toLowerCase()
+                            if (atRoot && !isRes && lower !== "res") continue
+                            await walk(h, path, false)
+                          }
+                        }
+                      }
+                      await walk(rootHandle, (rootHandle?.name || "root"), true)
+                      return out
+                    }
+
+                    const files = await collectPgFiles(dirHandle)
+                    console.log("[pg] picked files:", files.length)
+                    if (files.length === 0) {
+                      setError("В выбранной папке не найдено .pg архивов. Выберите корень игры или папку res.")
+                      setBusy(false)
+                      return
+                    }
+                    await onOpenFolder(files)
+                    return
+                  }
+                } catch (e: any) {
+                  if (e && e.name === "AbortError") { setBusy(false); return }
+                  console.error("[pg] folder open failed", e)
+                  setError(e instanceof Error ? e.message : String(e))
+                  setBusy(false)
+                  return
+                }
+                folderInputRef.current?.click()
+              }}
+            >
               {busy ? <Loader2 className="mr-2 size-4 animate-spin" /> : null}
-              Открыть архив
+              Открыть папку игры
             </Button>
           </div>
         </header>
@@ -676,7 +750,7 @@ export default function App() {
                       void revealPath(selectedPathRef.current)
                     }
                   }}
-                  placeholder="Поиск (как в проводнике, *.dds)..."
+                  placeholder="Поиск (имя или расширение, *.dds)..."
                   className="h-8 pl-8 text-[13px]"
                   disabled={!archiveName}
                 />
@@ -688,7 +762,7 @@ export default function App() {
                 {error && <div className="px-2 py-2 text-sm text-red-400">{error}</div>}
                 {!archiveName && !error && (
                   <div className="px-3 py-6 text-center text-sm text-muted-foreground">
-                    Откройте `.pg` архив
+                    Откройте папку игры (res), чтобы увидеть содержимое архивов.
                   </div>
                 )}
 
@@ -697,7 +771,7 @@ export default function App() {
                     {indexStatus === "building" && (
                       <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
                         <Loader2 className="size-3.5 animate-spin" />
-                        <span>Индексирую архив для поиска... {indexCount > 0 ? `(${indexCount})` : ""}</span>
+                        <span>Индексация файлов для поиска... {indexCount > 0 ? `(${indexCount})` : ""}</span>
                       </div>
                     )}
                     {searchResults ? (
@@ -882,11 +956,11 @@ export default function App() {
                     <div className="mb-2 text-foreground/80">Область просмотра</div>
                     <div>
                       {archiveName
-                        ? "Выберите файл в дереве. Скрипты декомпилируются, изображения/аудио/видео показываются."
-                        : "Откройте .pg архив, чтобы увидеть содержимое."}
+                        ? "Выберите файл в дереве. Доступны декомпиляция, предпросмотр, аудио и текст."
+                        : "Откройте папку игры, чтобы увидеть объединённое содержимое архивов."}
                     </div>
                     {archiveEntries != null && (
-                      <div className="mt-2 text-xs text-muted-foreground">Записей в TOC: {archiveEntries}</div>
+                      <div className="mt-2 text-xs text-muted-foreground">Записей в TOC (все архивы): {archiveEntries}</div>
                     )}
                   </div>
                 </div>
@@ -927,7 +1001,7 @@ export default function App() {
               {preview.status === "script" && (
                 <div className="flex h-full min-h-0 flex-col">
                   <div className="border-b px-4 py-2 text-xs text-muted-foreground">
-                    Декомпилированный вид (исходный файл: {preview.name})
+                    Декомпилированный код (исходный файл: {preview.name})
                     {!preview.clean ? " — декомпиляция неполная (clean=false)" : ""}
                   </div>
                   <ScrollArea className="min-h-0 flex-1">
@@ -961,7 +1035,7 @@ export default function App() {
                       src={preview.url}
                       className="w-full max-w-2xl"
                       onError={() =>
-                        setPreviewState({ ...preview, note: "Браузер не смог воспроизвести этот формат. Можно скачать файл." })
+                        setPreviewState({ ...preview, note: "Не удалось отрисовать этот формат. Можно скачать файл." })
                       }
                     />
                     {preview.note && (
@@ -985,7 +1059,7 @@ export default function App() {
                       src={preview.url}
                       className="max-h-full max-w-full rounded-md bg-black"
                       onError={() =>
-                        setPreviewState({ ...preview, note: "Браузер не смог воспроизвести этот формат/кодек. Можно скачать файл и открыть во внешнем плеере." })
+                        setPreviewState({ ...preview, note: "Не удалось отрисовать этот формат/модель. Можно скачать файл и открыть во внешнем просмотрщике." })
                       }
                     />
                     {preview.note && (
