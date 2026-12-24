@@ -10,13 +10,11 @@ type Props = {
 
 type ViewerHandle = {
   resetCamera: () => void
-  setWireframe: (value: boolean) => void
 }
 
 function createMaterial(
   m: LoadedMaterial,
   renderer: THREE.WebGLRenderer,
-  wireframe: boolean,
 ): THREE.MeshStandardMaterial {
   let map: THREE.DataTexture | undefined
   if (m.diffuse) {
@@ -48,7 +46,6 @@ function createMaterial(
     side: THREE.DoubleSide,
     alphaTest,
     transparent: false,
-    wireframe,
   })
   if (!m.diffuse) {
     material.color.setRGB(m.color[0], m.color[1], m.color[2], THREE.SRGBColorSpace)
@@ -162,8 +159,6 @@ function computeBounds(model: LoadedModel): { center: THREE.Vector3; radius: num
 export default function ModelViewer({ model }: Props) {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const viewerRef = useRef<ViewerHandle | null>(null)
-  const wireframeRef = useRef(false)
-  const [wireframe, setWireframe] = useState(false)
   const [showTextures, setShowTextures] = useState(true)
   const [selectedAnimation, setSelectedAnimation] = useState<string | null>(null)
   const [animData, setAnimData] = useState<AnimationFile | null>(null)
@@ -361,7 +356,7 @@ export default function ModelViewer({ model }: Props) {
     addDirectional(0xffddb8, 0.75, center.clone().add(new THREE.Vector3(-radius * 1.2, radius * 2.2, radius * -3.0)))
 
     const materials = model.materials.length > 0
-      ? model.materials.map((m) => createMaterial(m, renderer, wireframeRef.current))
+      ? model.materials.map((m) => createMaterial(m, renderer))
       : [new THREE.MeshStandardMaterial({ color: 0xbcc5d4, roughness: 0.82, metalness: 0.04, side: THREE.DoubleSide })]
     materialsRef.current = materials
     modelMaterialsRef.current = model.materials
@@ -686,12 +681,6 @@ export default function ModelViewer({ model }: Props) {
         controls.target.copy(center)
         controls.update()
       },
-      setWireframe: (value: boolean) => {
-        for (const material of materials) {
-          material.wireframe = value
-          material.needsUpdate = true
-        }
-      },
     }
     viewerRef.current = handle
 
@@ -710,13 +699,6 @@ export default function ModelViewer({ model }: Props) {
       if (renderer.domElement.parentElement === mount) mount.removeChild(renderer.domElement)
     }
   }, [model])
-
-  function toggleWireframe() {
-    const next = !wireframe
-    setWireframe(next)
-    wireframeRef.current = next
-    viewerRef.current?.setWireframe(next)
-  }
 
   function toggleTextures() {
     const next = !showTextures
@@ -834,17 +816,6 @@ export default function ModelViewer({ model }: Props) {
               onClick={toggleTextures}
             >
               Текстуры
-            </button>
-            <button
-              type="button"
-              className={`rounded-md border px-2.5 py-1.5 text-[11px] backdrop-blur-sm transition-colors ${
-                wireframe
-                  ? "border-sky-400/60 bg-sky-500/30 text-sky-100"
-                  : "border-white/15 bg-black/50 text-slate-200 hover:bg-black/70"
-              }`}
-              onClick={toggleWireframe}
-            >
-              Каркас
             </button>
           </div>
           <div className="pointer-events-none absolute bottom-2 left-3 text-[11px] text-slate-400/80">
