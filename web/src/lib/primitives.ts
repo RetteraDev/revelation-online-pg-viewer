@@ -14,6 +14,8 @@ export type PrimitiveMesh = {
   positions: Float32Array
   normals: Float32Array
   uvs: Float32Array
+  boneIndices?: Uint16Array // 3 per vertex
+  boneWeights?: Float32Array // 3 per vertex
   indices: Uint32Array
   groups: PrimitiveGroupInfo[]
   vertexCount: number
@@ -167,12 +169,36 @@ function parseVertexSection(
   const positions = new Float32Array(count * 3)
   const normals = new Float32Array(count * 3)
   const uvs = new Float32Array(count * 2)
+  const isSkinned = ty.includes("iiiww") || ty.includes("nuvi")
+  let boneIndices: Uint16Array | undefined
+  let boneWeights: Float32Array | undefined
+  if (isSkinned) {
+    boneIndices = new Uint16Array(count * 3)
+    boneWeights = new Float32Array(count * 3)
+  }
   let minX = Infinity
   let minY = Infinity
   let minZ = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
   let maxZ = -Infinity
+
+  let iiiww32Variant = { ii: [24,25,26], ww: [27,28] } // default for 29/32B
+  if (ty === "xyznuviiiww" && (safeStride === 32 || safeStride === 29)) {
+    const variants = [
+      { ii: [24,25,26], ww: [27,28] }, // 3 indices + 2 weights (w2 implicit)
+      { ii: [24,25,26], ww: [27,28,29] },
+      { ii: [26,27,28], ww: [24,25] },
+      { ii: [24,26,28], ww: [25,27] },
+    ]
+    outer: for (const v of variants) {
+      for (let k = 0; k < Math.min(count, 400); k++) {
+        const o2 = p + k * safeStride
+        const a = bytes[o2+v.ii[0]] ?? 0, b = bytes[o2+v.ii[1]] ?? 0, c = bytes[o2+v.ii[2]] ?? 0
+        if ((a|b|c) !== 0) { iiiww32Variant = v as any; break outer }
+      }
+    }
+  }
 
   for (let i = 0; i < count; i++) {
     const o = p + i * safeStride
@@ -209,6 +235,70 @@ function parseVertexSection(
       uvs[i * 2] = view.getFloat32(o + uvOffset, true)
       uvs[i * 2 + 1] = view.getFloat32(o + uvOffset + 4, true)
     }
+
+    if (isSkinned && boneIndices && boneWeights) {
+      // Best-effort layouts. Real layouts vary by format/packing; this is MVP.
+      let i0 = 0, i1 = 0, i2 = 0, w0 = 1, w1 = 0, w2 = 0
+      if (ty.includes("iiiww") && safeStride >= 68) {
+        // 68B source (xyznuviiiwwtb / ...tb): indices at 32,33,34 divided by 3; weights at 37,38
+        i0 = ((bytes[o + 32] ?? 0) / 3) | 0
+        i1 = ((bytes[o + 33] ?? 0) / 3) | 0
+        i2 = ((bytes[o + 34] ?? 0) / 3) | 0
+        w1 = (bytes[o + 37] ?? 0) / 255
+        w0 = (bytes[o + 38] ?? 0) / 255
+        w2 = Math.max(0, 1 - w0 - w1)
+      } else if (ty === "xyznuviiiww" && (safeStride === 32 || safeStride === 29)) {
+        const picked = iiiww32Variant
+        i0 = bytes[o + picked.ii[0]] ?? 0
+        i1 = bytes[o + picked.ii[1]] ?? 0
+        i2 = bytes[o + picked.ii[2]] ?? 0
+        if (picked.ww.length === 2) {
+          w0 = (bytes[o + picked.ww[0]] ?? 0) / 255
+          w1 = (bytes[o + picked.ww[1]] ?? 0) / 255
+          w2 = Math.max(0, 1 - w0 - w1)
+        } else {
+          w0 = (bytes[o + picked.ww[0]] ?? 0) / 255
+          w1 = (bytes[o + picked.ww[1]] ?? 0) / 255
+          w2 = (bytes[o + picked.ww[2]] ?? 0) / 255
+          const ws = w0 + w1 + w2
+          if (ws > 0.001) { w0 /= ws; w1 /= ws; w2 /= ws; } else { w0 = 1; w1 = 0; w2 = 0; }
+        }
+        if (i0 % 3 === 0 && i1 % 3 === 0 && i2 % 3 === 0 && (i0|i1|i2) !== 0) { i0/=3; i1/=3; i2/=3; }
+      } else if (ty.includes("xyznuviiiwwtb") && safeStride === 37) {
+        // BW skinned format (37B): pos(12)+packedNormal(4)+uv(8)+i0,i1,i2,w1,w2 + tb(8)
+        // In this game's files indices are stored as boneIndex*3 (same convention seen in 68B path).
+        i0 = bytes[o + 24] ?? 0
+        i1 = bytes[o + 25] ?? 0
+        i2 = bytes[o + 26] ?? 0
+        if (i0 % 3 === 0 && i1 % 3 === 0 && i2 % 3 === 0 && (i0 | i1 | i2) !== 0) { i0 /= 3; i1 /= 3; i2 /= 3; }
+        const bw1 = (bytes[o + 27] ?? 0) / 255
+        const bw2 = (bytes[o + 28] ?? 0) / 255
+        w0 = bw1
+        w1 = bw2
+        w2 = Math.max(0, 1 - bw1 - bw2)
+      } else if (ty.includes("iiiww") && safeStride >= 40) {
+        // Common 40B packed skinned layout guess.
+        const base = safeStride - 8
+        i0 = bytes[o + base] ?? 0
+        i1 = bytes[o + base + 1] ?? 0
+        i2 = bytes[o + base + 2] ?? 0
+        w1 = (bytes[o + base + 5] ?? 0) / 255
+        w0 = (bytes[o + base + 6] ?? 0) / 255
+        w2 = Math.max(0, 1 - w0 - w1)
+      } else if (ty.endsWith("nuvi") || ty.includes("xyznuvitb")) {
+        const idxOff = 32
+        if (o + idxOff + 4 <= end) {
+          const raw = view.getUint32(o + idxOff, true)
+          i0 = raw & 0xff; i1 = 0; i2 = 0; w0 = 1; w1 = 0; w2 = 0
+        }
+      }
+      boneIndices[i * 3] = i0
+      boneIndices[i * 3 + 1] = i1
+      boneIndices[i * 3 + 2] = i2
+      boneWeights[i * 3] = w0
+      boneWeights[i * 3 + 1] = w1
+      boneWeights[i * 3 + 2] = w2
+    }
   }
 
   if (!Number.isFinite(minX)) {
@@ -217,10 +307,12 @@ function parseVertexSection(
   }
 
   return {
-    vtype: typeName,
+    vtype: `${typeName}#${safeStride}`,
     positions,
     normals,
     uvs,
+    boneIndices,
+    boneWeights,
     vertexCount: count,
     min: [minX, minY, minZ],
     max: [maxX, maxY, maxZ],
@@ -314,6 +406,8 @@ export function parsePrimitives(bytes: Uint8Array): PrimitiveParseResult {
         positions: v.positions,
         normals: v.normals,
         uvs: v.uvs,
+        boneIndices: v.boneIndices,
+        boneWeights: v.boneWeights,
         indices: idx.indices,
         groups: idx.groups,
         vertexCount: v.vertexCount,

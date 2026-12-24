@@ -1,4 +1,4 @@
-import { decodeDds } from "./dds"
+﻿import { decodeDds } from "./dds"
 import { parsePrimitives, type PrimitiveMesh } from "./primitives"
 import {
   isPxmlNode,
@@ -13,7 +13,9 @@ import {
   pxString,
   type PxmlNode,
 } from "./pxml"
-import { getArchiveFamilyBaseNames, readFileResolved, type ReadFileResult } from "./pg"
+import { getArchiveFamilyBaseNames, listDir, readFileResolved, type ReadFileResult } from "./pg"
+import { parseAnimation, type AnimationFile } from "./animation"
+export type { AnimationFile } from "./animation"
 
 export type LoadedTexture = {
   originalPath: string
@@ -50,6 +52,9 @@ export type LoadedMesh = {
   positions: Float32Array
   normals: Float32Array
   uvs: Float32Array
+  boneIndices?: Uint16Array
+  boneWeights?: Float32Array
+  nodeNames?: string[] // bone palette from renderSet
   indices: Uint32Array
   groups: RenderMeshGroup[]
   vertexCount: number
@@ -58,11 +63,17 @@ export type LoadedMesh = {
   max: [number, number, number]
 }
 
+export type LoadedNode = { identifier: string; parent?: string; transform?: number[] }
+
 export type LoadedModel = {
   name: string
   primitivesPath: string
   visualPath?: string
   modelPath?: string
+  animations: string[]
+  /** FPS per animation path (lowercase key) from .model XML <animation frameRate="...">. */
+  animationFrameRates: Record<string, number>
+  nodes: LoadedNode[]
   meshes: LoadedMesh[]
   materials: LoadedMaterial[]
   warnings: string[]
@@ -103,11 +114,19 @@ type VisualGeometry = {
   base: string
   verticesName: string
   indicesName: string
+  nodeNames: string[] // renderSet node palette (bone palette for skinned primitives)
   materials: VisualMaterial[]
+}
+
+type VisualNode = {
+  identifier: string
+  parent?: string
+  transform?: number[] // 16 floats
 }
 
 type VisualInfo = {
   geometries: VisualGeometry[]
+  nodes: VisualNode[]
   primitivesLod?: string
   warnings: string[]
 }
@@ -442,7 +461,7 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
     root = parsePxml(bytes)
   } catch (e) {
     warnings.push(`Не удалось разобрать .visual как PXML: ${e instanceof Error ? e.message : String(e)}`)
-    return { geometries: [], warnings }
+    return { geometries: [], nodes: [], warnings }
   }
 
   let renderSets = root.children
@@ -478,7 +497,13 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
         const directMat = pxChildNode(geom, "material")
         if (directMat) materials.push(parseVisualMaterial(directMat))
       }
-      geometries.push({ base, verticesName, indicesName, materials })
+      const nodeNames: string[] = []
+      for (const [k, v] of rs.children) {
+        if (k !== "node") continue
+        const nm = pxString(v)
+        if (nm && nm.trim()) nodeNames.push(nm.trim())
+      }
+      geometries.push({ base, verticesName, indicesName, nodeNames, materials })
     }
   }
 
@@ -488,8 +513,73 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
     if (s && s.trim()) { primitivesLod = s.trim(); break }
   }
 
+  // Parse node list (for animation binding / rigid node transforms)
+  const nodes: VisualNode[] = []
+  const walkNodes = (node: PxmlNode, parentName?: string) => {
+    for (const [k, v] of node.children) {
+      if (k !== "node" || !isPxmlNode(v)) continue
+      const identifier = pxString(pxChild(v, "identifier")) ?? pxString(v.value) ?? ""
+      let transform: number[] | undefined
+      const trRaw = pxChild(v, "transform") ?? pxChild(v, "worldTransform") ?? pxChild(v, "localTransform") ?? pxChild(v, "bindTransform")
+      if (trRaw !== undefined) {
+        const floats: number[] = []
+        const pushFloats = (arr: number[] | undefined) => {
+          if (!arr) return
+          for (const x of arr) if (Number.isFinite(x)) floats.push(x)
+        }
+        const collect = (val: any) => {
+          if (val == null) return
+          if (Array.isArray(val)) { for (const x of val) if (typeof x === "number" && Number.isFinite(x)) floats.push(x); return }
+          if (typeof val === "number") { if (Number.isFinite(val)) floats.push(val); return }
+          if (typeof val === "string") {
+            const parts = val.trim().split(/[\s,]+/).map(Number).filter((n) => Number.isFinite(n))
+            if (parts.length >= 3) { floats.push(...parts); return }
+          }
+          if (val instanceof Uint8Array) { pushFloats(pxFloats(val)); return }
+          if (isPxmlNode(val)) {
+            // If this node itself is a vector/blob value, extract it.
+            const vf = pxFloats(val)
+            if (vf && vf.length > 0 && val.children.length === 0) { pushFloats(vf); return }
+            if (typeof val.value === "string") collect(val.value)
+            if (val.value instanceof Uint8Array) pushFloats(pxFloats(val.value))
+            else if (Array.isArray(val.value)) collect(val.value)
+            else if (typeof val.value === "number") floats.push(val.value)
+            for (const [, cv] of val.children) collect(cv)
+            return
+          }
+        }
+        collect(trRaw)
+        if (floats.length === 16) transform = floats
+        else if (floats.length === 12) {
+          // BigWorld visual node transform: row-vector 3x3 rotation (9 floats)
+          // followed by translation (3 floats). Convert to a column-vector 4x4
+          // matrix (row-major argument order expected by THREE.Matrix4.set):
+          // transpose the 3x3 and place translation in the last column.
+          transform = [
+            floats[0], floats[3], floats[6], floats[9],
+            floats[1], floats[4], floats[7], floats[10],
+            floats[2], floats[5], floats[8], floats[11],
+            0, 0, 0, 1,
+          ]
+        }
+      }
+      if (identifier) nodes.push({ identifier, transform, parent: parentName })
+      walkNodes(v, identifier || parentName)
+    }
+  }
+  walkNodes(root)
+  // Fallback if nested walk found nothing (flat visuals)
+  if (nodes.length === 0) {
+    const nodeNodes = pxFindNodes(root, "node")
+    for (const n of nodeNodes) {
+      const identifier = pxString(pxChild(n, "identifier")) ?? pxString(n.value) ?? ""
+      if (!identifier) continue
+      nodes.push({ identifier })
+    }
+  }
+
   if (geometries.length === 0) warnings.push("В .visual не найдено renderSet/geometry.")
-  return { geometries, primitivesLod, warnings }
+  return { geometries, nodes, primitivesLod, warnings }
 }
 
 async function loadTexture(
@@ -532,6 +622,63 @@ async function loadTexture(
   }
 }
 
+type ModelAnimationEntry = { name: string; frameRate: number; nodes: string }
+
+function parseModelAnimationEntries(bytes: Uint8Array): ModelAnimationEntry[] {
+  const out: ModelAnimationEntry[] = []
+  try {
+    const root = parsePxml(bytes)
+    for (const [k, v] of root.children) {
+      if (k !== "animation" || !isPxmlNode(v)) continue
+      const name = pxString(pxChild(v, "name"))?.trim() ?? ""
+      const nodes = pxString(pxChild(v, "nodes"))?.trim() ?? ""
+      const fr = pxFloats(pxChild(v, "frameRate"))?.[0]
+      const frameRate = fr && Number.isFinite(fr) && fr > 0 ? fr : 30
+      out.push({ name, frameRate, nodes })
+    }
+  } catch {
+    // Not PXML / optional metadata.
+  }
+  return out
+}
+
+async function discoverAnimations(modelInnerPath: string): Promise<string[]> {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (p: string) => {
+    const n = normPath(p)
+    const k = n.toLowerCase()
+    if (!n || seen.has(k)) return
+    seen.add(k)
+    out.push(n)
+  }
+
+  const baseDir = dirname(modelInnerPath)
+  const dirs = [baseDir, `${baseDir}/ani`, `${baseDir}/animation`, `${baseDir}/animations`]
+  const parts = baseDir.split("/").filter(Boolean)
+  if (parts.length > 1) {
+    dirs.push(parts.slice(0, -1).join("/") + "/ani")
+    dirs.push(parts.slice(0, -1).join("/") + "/animation")
+  }
+
+  for (const dir of dirs) {
+    if (!dir) continue
+    try {
+      const entries = await listDir(dir)
+      for (const e of entries) {
+        if (e.is_dir) continue
+        const n = e.name.toLowerCase()
+        if (n.endsWith(".animation")) add(`${dir}/${e.name}`)
+      }
+    } catch {
+      // dir may not exist
+    }
+  }
+
+  out.sort((a, b) => a.localeCompare(b))
+  return out
+}
+
 export async function loadModelPreview(input: LoadModelInput): Promise<LoadedModel> {
   const { innerPath, fileName, bytes } = input
   const progress = input.onProgress ?? (() => undefined)
@@ -545,6 +692,7 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
   let visualBytes: Uint8Array | null = null
   let visualPathResolved: string | undefined
   let modelPath: string | undefined
+  let modelBytes: Uint8Array | undefined
   let visualBasePath: string | undefined
   let primitivesLookupBase: string | undefined
 
@@ -572,6 +720,7 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
     }
   } else if (lowerName.endsWith(".model") || lowerInner.endsWith(".model")) {
     modelPath = inner
+    modelBytes = bytes
     const visualRef = parseVisualReference(bytes)
     const modelBase = stripKnownExt(inner, ".model")
     progress("Поиск .visual и .primitives...")
@@ -634,7 +783,7 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
   const primRes = parsePrimitives(primitivesBytes)
   warnings.push(...primRes.warnings)
 
-  let visual: VisualInfo = { geometries: [], warnings: [] }
+  let visual: VisualInfo = { geometries: [], nodes: [], warnings: [] }
   if (visualBytes) {
     visual = parseVisualBytes(visualBytes)
     warnings.push(...visual.warnings)
@@ -652,6 +801,7 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
   type RawMeshPlan = {
     mesh: PrimitiveMesh
     geometry?: VisualGeometry
+    nodeNames?: string[]
     materialIndices: number[]
     renderGroups: RenderMeshGroup[]
   }
@@ -691,7 +841,7 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
     } else {
       renderGroups = [{ start: 0, count: mesh.indices.length, materialIndex: materialIndices[0] }]
     }
-    plans.push({ mesh, geometry: geom, materialIndices, renderGroups })
+    plans.push({ mesh, geometry: geom, nodeNames: geom?.nodeNames, materialIndices, renderGroups })
   }
 
   // Collect unique diffuse textures before loading, so progress can show X/Y.
@@ -743,6 +893,9 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
     positions: p.mesh.positions,
     normals: p.mesh.normals,
     uvs: p.mesh.uvs,
+    boneIndices: p.mesh.boneIndices,
+    boneWeights: p.mesh.boneWeights,
+    nodeNames: p.nodeNames,
     indices: p.mesh.indices,
     groups: p.renderGroups,
     vertexCount: p.mesh.vertexCount,
@@ -760,14 +913,64 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
     texturesMissing: missingTextures.size,
   }
 
+  const animations: string[] = []
+  const animationFrameRates: Record<string, number> = {}
+  const animationSeen = new Set<string>()
+  const addAnimation = (p: string, frameRate: number) => {
+    const n = normPath(p)
+    const key = n.toLowerCase()
+    if (!n) return
+    animationFrameRates[key] = frameRate
+    if (animationSeen.has(key)) return
+    animationSeen.add(key)
+    animations.push(n)
+  }
+  try {
+    const discovered = await discoverAnimations(modelPath ?? visualPathResolved ?? inner)
+    for (const p of discovered) addAnimation(p, 30)
+  } catch {
+    // optional
+  }
+  const modelAnimEntries = modelBytes ? parseModelAnimationEntries(modelBytes) : []
+  for (const entry of modelAnimEntries) {
+    // Match discovered files by animation name (basename without extension).
+    const entryName = (entry.name || basename(entry.nodes || "").replace(/\.animation$/i, "")).toLowerCase()
+    let matched = false
+    for (const p of animations) {
+      const pName = basename(p).replace(/\.animation$/i, "").toLowerCase()
+      if (entryName && pName === entryName) {
+        animationFrameRates[p.toLowerCase()] = entry.frameRate
+        matched = true
+      }
+    }
+    if (matched || !entry.nodes) continue
+    // Model references an animation; normalize package prefix (char/22105/... -> 22105/...).
+    const base = entry.nodes.replace(/\.animation$/i, "")
+    const candidate = withResourceCandidates(base, [".animation"])[0] ?? `${base}.animation`
+    addAnimation(candidate, entry.frameRate)
+  }
+  animations.sort((a, b) => a.localeCompare(b))
+
   return {
     name: fileName,
     primitivesPath: primitivesPathResolved ?? inner,
     visualPath: visualPathResolved,
     modelPath,
+    animations,
+    animationFrameRates,
+    nodes: visual.nodes.map((n) => ({ identifier: n.identifier, parent: n.parent, transform: n.transform })),
     meshes,
     materials,
     warnings: Array.from(new Set(warnings)),
     stats,
   }
 }
+
+
+export async function loadAnimationByPath(animPath: string, frameRate = 30): Promise<{ path: string; anim: AnimationFile; sourceArchive: string }> {
+  const res = await readFileResolved(animPath)
+  if (!res) throw new Error(`Animation not found: ${animPath}`)
+  const anim = parseAnimation(res.bytes, frameRate)
+  return { path: res.resolvedPath ?? animPath, anim, sourceArchive: res.sourceArchive }
+}
+

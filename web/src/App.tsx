@@ -101,6 +101,38 @@ function isModelName(name: string) {
   const lower = name.toLowerCase()
   return [".model", ".visual", ".primitives", ".srt", ".geom", ".mesh", ".skeleton"].some((ext) => lower.endsWith(ext))
 }
+
+function modelBaseName(name: string): string | null {
+  const lower = name.toLowerCase()
+  if (lower.endsWith(".static.visual")) return name.slice(0, -".static.visual".length)
+  for (const ext of [".model", ".visual", ".primitives_processed", ".primitives", ".animation"]) {
+    if (lower.endsWith(ext)) return name.slice(0, -ext.length)
+  }
+  return null
+}
+
+function filterModelCompanions(nodes: Node[]): Node[] {
+  const modelBases = new Set<string>()
+  for (const n of nodes) {
+    if (n.isDir) continue
+    if (n.name.toLowerCase().endsWith(".model")) {
+      modelBases.add(n.name.slice(0, -".model".length).toLowerCase())
+    }
+  }
+  if (modelBases.size === 0) return nodes
+  return nodes.filter((n) => {
+    if (n.isDir) return true
+    const lower = n.name.toLowerCase()
+    const base = modelBaseName(n.name)
+    if (!base) return true
+    const baseLower = base.toLowerCase()
+    if (!modelBases.has(baseLower)) return true
+    // keep the .model itself; hide companion files
+    if (lower.endsWith(".model")) return true
+    if (lower.endsWith(".visual") || lower.endsWith(".static.visual") || lower.endsWith(".primitives") || lower.endsWith(".primitives_processed") || lower.endsWith(".animation")) return false
+    return true
+  })
+}
 function imageMime(name: string): string {
   const lower = name.toLowerCase()
   if (lower.endsWith(".png")) return "image/png"
@@ -209,7 +241,7 @@ export default function App() {
     const map = buildChildrenMap(entries)
     childrenMapRef.current = map
     const rootEntries = map.get("") || []
-    setTree(sortNodes(rootEntries.map(toNode)))
+    setTree(filterModelCompanions(sortNodes(rootEntries.map(toNode))))
     setIndexCount(entries.length)
     const dirs = entries.filter((n) => n.is_dir).length + 1
     setIndexDirsDone(dirs)
@@ -513,13 +545,13 @@ export default function App() {
 
     const map = childrenMapRef.current
     if (map) {
-      const children = sortNodes((map.get(node.path) || []).map(toNode))
+      const children = filterModelCompanions(sortNodes((map.get(node.path) || []).map(toNode)))
       setTree((prev) => updateNode(prev, node.path, (n) => ({ ...n, children, loaded: true, loading: false })))
       return
     }
     setTree((prev) => updateNode(prev, node.path, (n) => ({ ...n, loading: true, error: undefined })))
     try {
-      const children = sortNodes((await listDir(node.path)).map(toNode))
+      const children = filterModelCompanions(sortNodes((await listDir(node.path)).map(toNode)))
       setTree((prev) => updateNode(prev, node.path, (n) => ({ ...n, children, loaded: true, loading: false })))
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -693,9 +725,10 @@ export default function App() {
               className="hidden"
               multiple
               onChange={(e) => {
-                const files = e.target.files
+                // FileList is live and gets cleared by e.target.value = "" below.
+                const files = e.target.files ? Array.from(e.target.files) : []
                 e.target.value = ""
-                if (!files || files.length === 0) { setError("Папка не выбрана или браузер не вернул файлы."); return }
+                if (files.length === 0) { setError("Папка не выбрана или браузер не вернул файлы."); return }
                 void onOpenFolder(files)
               }}
             />
