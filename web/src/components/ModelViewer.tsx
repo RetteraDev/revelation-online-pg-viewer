@@ -12,7 +12,7 @@ type ViewerHandle = {
   resetCamera: () => void
 }
 
-function mapD3dBlendFactor(factor: number): THREE.BlendingFactor {
+function mapD3dBlendFactor(factor: number): number {
   switch (factor) {
     case 1: return THREE.ZeroFactor
     case 2: return THREE.OneFactor
@@ -69,10 +69,10 @@ function createMaterial(
     const dst = mapD3dBlendFactor(m.destBlend)
     material.blending = THREE.CustomBlending
     material.blendEquation = THREE.AddEquation
-    material.blendSrc = src
-    material.blendDst = dst
-    material.blendSrcAlpha = src
-    material.blendDstAlpha = dst
+    material.blendSrc = src as THREE.BlendingSrcFactor
+    material.blendDst = dst as THREE.BlendingDstFactor
+    material.blendSrcAlpha = src as THREE.BlendingSrcFactor
+    material.blendDstAlpha = dst as THREE.BlendingDstFactor
   }
   if (!m.diffuse) {
     material.color.setRGB(m.color[0], m.color[1], m.color[2], THREE.SRGBColorSpace)

@@ -1,4 +1,4 @@
-﻿# Локальные артефакты
+﻿# Build artifacts
 /target/
 /core/target/
 /wasm/target/
@@ -7,14 +7,19 @@
 /_out*/
 /tmp/
 
-# Python-мусор (на случай локальных экспериментов)
+# Web
+node_modules/
+web/dist/
+web/src/wasm/pkg/
+
+# Python
 __pycache__/
 *.py[cod]
 
-# Логи/временные файлы
+# Logs / temp
 *.log
 *.tmp
 
-# Системное
+# OS
 .DS_Store
 Thumbs.db
