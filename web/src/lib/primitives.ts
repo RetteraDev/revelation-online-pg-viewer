@@ -264,6 +264,18 @@ function parseVertexSection(
           if (ws > 0.001) { w0 /= ws; w1 /= ws; w2 /= ws; } else { w0 = 1; w1 = 0; w2 = 0; }
         }
         if (i0 % 3 === 0 && i1 % 3 === 0 && i2 % 3 === 0 && (i0|i1|i2) !== 0) { i0/=3; i1/=3; i2/=3; }
+      } else if (ty.includes("xyznuv2") && ty.includes("iiiww") && safeStride >= 45) {
+        // Two-UV skinned format (45B): pos(12)+packedNormal(4)+uv(8)+uv2(8)
+        // + i0,i1,i2(3)+w0,w1(2)+tb(8). Indices are stored as boneIndex*3.
+        i0 = bytes[o + 32] ?? 0
+        i1 = bytes[o + 33] ?? 0
+        i2 = bytes[o + 34] ?? 0
+        if (i0 % 3 === 0 && i1 % 3 === 0 && i2 % 3 === 0 && (i0 | i1 | i2) !== 0) { i0 /= 3; i1 /= 3; i2 /= 3; }
+        const bw0 = (bytes[o + 35] ?? 0) / 255
+        const bw1 = (bytes[o + 36] ?? 0) / 255
+        w0 = bw0
+        w1 = bw1
+        w2 = Math.max(0, 1 - bw0 - bw1)
       } else if (ty.includes("xyznuviiiwwtb") && safeStride === 37) {
         // BW skinned format (37B): pos(12)+packedNormal(4)+uv(8)+i0,i1,i2,w1,w2 + tb(8)
         // In this game's files indices are stored as boneIndex*3 (same convention seen in 68B path).
@@ -271,11 +283,11 @@ function parseVertexSection(
         i1 = bytes[o + 25] ?? 0
         i2 = bytes[o + 26] ?? 0
         if (i0 % 3 === 0 && i1 % 3 === 0 && i2 % 3 === 0 && (i0 | i1 | i2) !== 0) { i0 /= 3; i1 /= 3; i2 /= 3; }
-        const bw1 = (bytes[o + 27] ?? 0) / 255
-        const bw2 = (bytes[o + 28] ?? 0) / 255
-        w0 = bw1
-        w1 = bw2
-        w2 = Math.max(0, 1 - bw1 - bw2)
+        const bw0 = (bytes[o + 27] ?? 0) / 255
+        const bw1 = (bytes[o + 28] ?? 0) / 255
+        w0 = bw0
+        w1 = bw1
+        w2 = Math.max(0, 1 - bw0 - bw1)
       } else if (ty.includes("iiiww") && safeStride >= 40) {
         // Common 40B packed skinned layout guess.
         const base = safeStride - 8

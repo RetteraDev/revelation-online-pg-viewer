@@ -64,6 +64,28 @@ function readVector(view: DataView, p: number, length: number): { value: number[
   return { value, next: p + length }
 }
 
+// PXML type 5 stores strings as 6-bit packed characters from the standard
+// base64 alphabet (3 bytes -> 4 characters, no padding). E.g. the bytes
+// 72 16 ab ff 7d f4 db af f7 df 4d ba decode to "char/33026/33026".
+const PACKED_STRING_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function readPackedString(data: Uint8Array, p: number, length: number): string {
+  const end = Math.min(data.length, p + length)
+  let out = ""
+  let acc = 0
+  let bits = 0
+  for (let i = p; i < end; i++) {
+    acc = (acc << 8) | data[i]
+    bits += 8
+    while (bits >= 6) {
+      bits -= 6
+      out += PACKED_STRING_ALPHABET[(acc >>> bits) & 0x3f]
+    }
+    acc &= (1 << bits) - 1
+  }
+  return out
+}
+
 function readData(
   data: Uint8Array,
   view: DataView,
@@ -91,8 +113,7 @@ function readData(
     return { value: view.getUint8(p) === 1, next: p + length }
   }
   if (dt === 5) {
-    const value = data.slice(p, p + length)
-    return { value, next: p + length }
+    return { value: readPackedString(data, p, length), next: p + length }
   }
   if (dt === 6) {
     const r = readVector(view, p, length)
@@ -218,6 +239,24 @@ export function pxFindNodes(node: PxmlNode, name: string, limit = 2000): PxmlNod
 export function pxString(v: PxmlValue | undefined): string | undefined {
   if (typeof v === "string") return v
   if (isPxmlNode(v) && typeof v.value === "string") return v.value
+  return undefined
+}
+
+/**
+ * Opaque identifier/reference key for PXML values.
+ * Most identifiers are strings, but some exports store a node identifier (and
+ * matching renderSet node reference) as a binary blob (PXML data type 5).
+ * Preserve such blobs as a stable key instead of dropping the entry, so palette
+ * indices stay aligned with the renderSet node list.
+ */
+export function pxOpaqueKey(v: PxmlValue | undefined): string | undefined {
+  const raw = isPxmlNode(v) ? v.value : v
+  if (typeof raw === "string") return raw
+  if (raw instanceof Uint8Array) {
+    let hex = "#bin:"
+    for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, "0")
+    return hex
+  }
   return undefined
 }
 

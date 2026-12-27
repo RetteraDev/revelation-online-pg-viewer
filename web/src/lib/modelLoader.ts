@@ -10,6 +10,7 @@ import {
   pxFindValues,
   pxFloats,
   pxNumber,
+  pxOpaqueKey,
   pxString,
   type PxmlNode,
 } from "./pxml"
@@ -38,6 +39,12 @@ export type LoadedMaterial = {
   doubleSided: boolean
   alphaTest: boolean
   alphaReference: number
+  alphaBlend: boolean
+  colorMode: number
+  /** D3D11 blend factors (1=ZERO, 2=ONE, 5=SRC_ALPHA, 6=INV_SRC_ALPHA, ...). */
+  srcBlend: number
+  destBlend: number
+  depthWrite: boolean
 }
 
 export type RenderMeshGroup = {
@@ -108,7 +115,20 @@ type VisualMaterial = {
   doubleSided: boolean
   alphaTest: boolean
   alphaReference: number
+  alphaBlend: boolean
+  colorMode: number
+  srcBlend: number
+  destBlend: number
+  depthWrite: boolean
+  /** Raw PXML material parameters, used to override FXM defaults. */
+  boolProps: Map<string, boolean>
+  numProps: Map<string, number>
 }
+
+type FxmParam = { type: string; value: boolean | number | number[] | string }
+type FxmDefaults = { params: Map<string, FxmParam> }
+
+const fxmDefaultsCache = new Map<string, FxmDefaults | null>()
 
 type VisualGeometry = {
   base: string
@@ -439,6 +459,13 @@ function parseVisualMaterial(node: PxmlNode): VisualMaterial {
     doubleSided,
     alphaTest,
     alphaReference,
+    alphaBlend: false,
+    colorMode: 3,
+    srcBlend: 5,
+    destBlend: 6,
+    depthWrite: true,
+    boolProps,
+    numProps,
   }
 }
 
@@ -451,7 +478,151 @@ function defaultVisualMaterial(): VisualMaterial {
     doubleSided: true,
     alphaTest: false,
     alphaReference: 0,
+    alphaBlend: false,
+    colorMode: 3,
+    srcBlend: 5,
+    destBlend: 6,
+    depthWrite: true,
+    boolProps: new Map(),
+    numProps: new Map(),
   }
+}
+
+function fxmCandidates(fx: string): string[] {
+  const raw = normPath(fx)
+  if (!raw) return []
+  const base = raw.replace(/\.fx$/i, "")
+  const name = basename(base)
+  const out: string[] = []
+  const add = (p: string) => {
+    const n = normPath(p)
+    if (n && !out.includes(n)) out.push(n)
+  }
+  add(`${base}.11.fxm`)
+  add(`core/${name}.11.fxm`)
+  add(`shaders/core/${name}.11.fxm`)
+  return out
+}
+
+/**
+ * FXM files are XML effect metadata shipped in shaders.pg. The parameterList
+ * carries the default values for material parameters (including the OPT_*
+ * render states such as enableAlphaBlend/colorMode/alphaReference/doubleSided).
+ */
+function parseFxmText(text: string): FxmDefaults {
+  const params = new Map<string, FxmParam>()
+  const pl = /<parameterList>([\s\S]*?)<\/parameterList>/i.exec(text)
+  if (!pl) return { params }
+  const block = pl[1]
+  const paramRe = /<([A-Za-z_$][\w$.:-]*)\s*>([\s\S]*?)<\/\1\s*>/g
+  let m: RegExpExecArray | null
+  while ((m = paramRe.exec(block))) {
+    const name = m[1]
+    const body = m[2].replace(/<AnnotationList>[\s\S]*?<\/AnnotationList>/gi, "")
+    const field = (tag: string): string | undefined => {
+      const fm = new RegExp(`<${tag}\\s*>([\\s\\S]*?)</${tag}\\s*>`, "i").exec(body)
+      return fm ? fm[1].trim() : undefined
+    }
+    const type = field("Type") ?? ""
+    const valueText = field("Value")
+    if (!type && valueText === undefined) continue
+    let value: boolean | number | number[] | string = valueText ?? ""
+    if (type === "Bool") value = /^(true|1)$/i.test(valueText ?? "")
+    else if (type === "Int" || type === "UInt") value = Number(valueText ?? 0) || 0
+    else if (type === "Float") value = Number(valueText ?? 0) || 0
+    else if (type === "Vector4" || type === "Vector3" || type === "Vector2") {
+      value = (valueText ?? "").split(/\s+/).filter(Boolean).map((x) => Number(x) || 0)
+    }
+    params.set(name.toLowerCase(), { type, value })
+  }
+  return { params }
+}
+
+async function loadFxmDefaults(fx: string): Promise<FxmDefaults | null> {
+  const key = normPath(fx).toLowerCase()
+  if (!key) return null
+  if (fxmDefaultsCache.has(key)) return fxmDefaultsCache.get(key) ?? null
+  const res = await tryReadCandidates(fxmCandidates(fx))
+  let parsed: FxmDefaults | null = null
+  if (res) {
+    try {
+      parsed = parseFxmText(new TextDecoder("utf-8").decode(res.bytes))
+    } catch {
+      parsed = null
+    }
+  }
+  fxmDefaultsCache.set(key, parsed)
+  return parsed
+}
+
+function resolveMaterialRenderStates(m: VisualMaterial, fxm: FxmDefaults | null): void {
+  const fxParam = (name: string): FxmParam | undefined => fxm?.params.get(name.toLowerCase())
+  const matBool = (name: string): boolean | undefined => {
+    const k = name.toLowerCase()
+    if (m.boolProps.has(k)) return m.boolProps.get(k)
+    if (m.numProps.has(k)) return (m.numProps.get(k) ?? 0) !== 0
+    return undefined
+  }
+  const matNum = (name: string): number | undefined => {
+    const k = name.toLowerCase()
+    if (m.numProps.has(k)) return m.numProps.get(k)
+    if (m.boolProps.has(k)) return m.boolProps.get(k) ? 1 : 0
+    return undefined
+  }
+  const fxBool = (name: string): boolean | undefined => {
+    const v = fxParam(name)?.value
+    if (typeof v === "boolean") return v
+    if (typeof v === "number") return v !== 0
+    return undefined
+  }
+  const fxNum = (name: string): number | undefined => {
+    const v = fxParam(name)?.value
+    if (typeof v === "number") return v
+    if (typeof v === "boolean") return v ? 1 : 0
+    return undefined
+  }
+
+  // Material properties override effect defaults; then engine fallbacks.
+  const doubleSided = matBool("doubleSided") ?? fxBool("doubleSided") ?? false
+  const alphaTest = matBool("alphaTestEnable") ?? fxBool("alphaTestEnable") ?? false
+  const alphaReference = matNum("alphaReference") ?? fxNum("alphaReference") ?? 0
+  const depthWrite = matBool("enableWriteZ") ?? fxBool("enableWriteZ") ?? true
+
+  const effectiveEnableAlphaBlend = matBool("enableAlphaBlend") ?? fxBool("enableAlphaBlend")
+  const effectiveAlphaBlend = matBool("alphaBlend") ?? fxBool("alphaBlend")
+  const alphaBlend = (effectiveEnableAlphaBlend ?? false) || (effectiveAlphaBlend ?? false)
+
+  const colorMode = matNum("colorMode") ?? fxNum("colorMode") ?? 3
+  let srcBlend = matNum("srcBlend") ?? fxNum("srcBlend") ?? 5
+  let destBlend = matNum("destBlend") ?? fxNum("destBlend") ?? 6
+  if (alphaBlend) {
+    // Moo::EffectMaterial11 skinned-effect parameter block (sub_14036AFB0 case 2):
+    // when enableAlphaBlend is on, colorMode selects D3D11 blend factors.
+    const factors: Record<number, [number, number]> = {
+      1: [5, 2], // SRC_ALPHA, ONE
+      2: [2, 6], // ONE, INV_SRC_ALPHA
+      3: [5, 6], // SRC_ALPHA, INV_SRC_ALPHA
+      4: [3, 2], // SRC_COLOR, ONE
+      5: [4, 3], // INV_SRC_COLOR, SRC_COLOR
+      6: [2, 1], // ONE, ZERO
+      7: [2, 2], // ONE, ONE
+      8: [9, 1], // DEST_COLOR, ZERO
+    }
+    const picked = factors[colorMode]
+    if (picked) {
+      srcBlend = picked[0]
+      destBlend = picked[1]
+    }
+  }
+
+  m.doubleSided = doubleSided
+  m.alphaTest = alphaTest
+  m.alphaReference = alphaReference
+  m.alphaBlend = alphaBlend
+  m.colorMode = colorMode
+  m.srcBlend = srcBlend
+  m.destBlend = destBlend
+  m.depthWrite = depthWrite
 }
 
 function parseVisualBytes(bytes: Uint8Array): VisualInfo {
@@ -500,8 +671,10 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
       const nodeNames: string[] = []
       for (const [k, v] of rs.children) {
         if (k !== "node") continue
-        const nm = pxString(v)
-        if (nm && nm.trim()) nodeNames.push(nm.trim())
+        const nm = pxOpaqueKey(v)
+        if (!nm) continue
+        const key = nm.startsWith("#bin:") ? nm : nm.trim()
+        if (key) nodeNames.push(key)
       }
       geometries.push({ base, verticesName, indicesName, nodeNames, materials })
     }
@@ -518,7 +691,7 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
   const walkNodes = (node: PxmlNode, parentName?: string) => {
     for (const [k, v] of node.children) {
       if (k !== "node" || !isPxmlNode(v)) continue
-      const identifier = pxString(pxChild(v, "identifier")) ?? pxString(v.value) ?? ""
+      const identifier = pxOpaqueKey(pxChild(v, "identifier")) ?? pxOpaqueKey(v.value) ?? ""
       let transform: number[] | undefined
       const trRaw = pxChild(v, "transform") ?? pxChild(v, "worldTransform") ?? pxChild(v, "localTransform") ?? pxChild(v, "bindTransform")
       if (trRaw !== undefined) {
@@ -572,7 +745,7 @@ function parseVisualBytes(bytes: Uint8Array): VisualInfo {
   if (nodes.length === 0) {
     const nodeNodes = pxFindNodes(root, "node")
     for (const n of nodeNodes) {
-      const identifier = pxString(pxChild(n, "identifier")) ?? pxString(n.value) ?? ""
+      const identifier = pxOpaqueKey(pxChild(n, "identifier")) ?? pxOpaqueKey(n.value) ?? ""
       if (!identifier) continue
       nodes.push({ identifier })
     }
@@ -844,6 +1017,25 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
     plans.push({ mesh, geometry: geom, nodeNames: geom?.nodeNames, materialIndices, renderGroups })
   }
 
+  // Resolve effect defaults (.11.fxm) and material render states.
+  const fxList: string[] = []
+  const fxSeen = new Set<string>()
+  for (const m of rawMaterials) {
+    const key = normPath(m.fx).toLowerCase()
+    if (key && !fxSeen.has(key)) {
+      fxSeen.add(key)
+      fxList.push(m.fx)
+    }
+  }
+  if (fxList.length > 0) progress("Чтение параметров эффектов...")
+  const fxmDefaultsByFx = new Map<string, FxmDefaults | null>()
+  await Promise.all(fxList.map(async (fx) => {
+    fxmDefaultsByFx.set(normPath(fx).toLowerCase(), await loadFxmDefaults(fx))
+  }))
+  for (const m of rawMaterials) {
+    resolveMaterialRenderStates(m, fxmDefaultsByFx.get(normPath(m.fx).toLowerCase()) ?? null)
+  }
+
   // Collect unique diffuse textures before loading, so progress can show X/Y.
   const diffusePathByKey = new Map<string, string>()
   for (const m of rawMaterials) {
@@ -876,6 +1068,11 @@ export async function loadModelPreview(input: LoadModelInput): Promise<LoadedMod
       doubleSided: m.doubleSided,
       alphaTest: m.alphaTest,
       alphaReference: m.alphaReference,
+      alphaBlend: m.alphaBlend,
+      colorMode: m.colorMode,
+      srcBlend: m.srcBlend,
+      destBlend: m.destBlend,
+      depthWrite: m.depthWrite,
     }
   })
 

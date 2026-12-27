@@ -12,6 +12,23 @@ type ViewerHandle = {
   resetCamera: () => void
 }
 
+function mapD3dBlendFactor(factor: number): THREE.BlendingFactor {
+  switch (factor) {
+    case 1: return THREE.ZeroFactor
+    case 2: return THREE.OneFactor
+    case 3: return THREE.SrcColorFactor
+    case 4: return THREE.OneMinusSrcColorFactor
+    case 5: return THREE.SrcAlphaFactor
+    case 6: return THREE.OneMinusSrcAlphaFactor
+    case 7: return THREE.DstAlphaFactor
+    case 8: return THREE.OneMinusDstAlphaFactor
+    case 9: return THREE.DstColorFactor
+    case 10: return THREE.OneMinusDstColorFactor
+    case 11: return THREE.SrcAlphaSaturateFactor
+    default: return THREE.OneFactor
+  }
+}
+
 function createMaterial(
   m: LoadedMaterial,
   renderer: THREE.WebGLRenderer,
@@ -34,7 +51,7 @@ function createMaterial(
   }
 
   let alphaTest = 0
-  if (m.alphaTest) {
+  if (m.alphaTest && m.alphaReference > 0) {
     alphaTest = Math.min(0.99, Math.max(0, m.alphaReference / 255))
   }
 
@@ -42,11 +59,21 @@ function createMaterial(
     map,
     roughness: 0.82,
     metalness: 0.04,
-    // Game geometry is left-handed D3D; DoubleSide avoids culling/winding differences.
-    side: THREE.DoubleSide,
+    side: m.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
     alphaTest,
-    transparent: false,
+    transparent: m.alphaBlend,
+    depthWrite: m.depthWrite !== false,
   })
+  if (m.alphaBlend) {
+    const src = mapD3dBlendFactor(m.srcBlend)
+    const dst = mapD3dBlendFactor(m.destBlend)
+    material.blending = THREE.CustomBlending
+    material.blendEquation = THREE.AddEquation
+    material.blendSrc = src
+    material.blendDst = dst
+    material.blendSrcAlpha = src
+    material.blendDstAlpha = dst
+  }
   if (!m.diffuse) {
     material.color.setRGB(m.color[0], m.color[1], m.color[2], THREE.SRGBColorSpace)
   } else {
@@ -78,10 +105,34 @@ function computeAnimationRootStartOffset(anim: AnimationFile, nodes: LoadedModel
   }
   const isSceneRoot = (n: LoadedModel["nodes"][number]) => n.identifier.toLowerCase() === "scene root"
   const hasChannel = (n: LoadedModel["nodes"][number]) => interp.has(n.identifier.toLowerCase())
-  const root =
-    list.find((n) => !isSceneRoot(n) && n.parent && n.parent.toLowerCase() === "scene root" && hasChannel(n)) ||
-    list.find((n) => !isSceneRoot(n) && !n.parent && hasChannel(n)) ||
-    list.find((n) => !isSceneRoot(n) && hasChannel(n))
+  const depthOf = (n: LoadedModel["nodes"][number]) => {
+    let d = 0
+    let parentName = n.parent
+    let guard = 0
+    while (parentName && guard++ < 64) {
+      d++
+      const pn = nodeByName.get(parentName.toLowerCase())
+      if (!pn) break
+      parentName = pn.parent
+    }
+    return d
+  }
+  // Only a single skeleton root near the top of the hierarchy represents a
+  // scene-space root clip. Clips that only animate scattered local bones (for
+  // example face/hair bones deep in the skeleton) must not be recentered.
+  const topAnimated = list.filter((n) => {
+    if (isSceneRoot(n) || !hasChannel(n)) return false
+    let parentName = n.parent
+    let guard = 0
+    while (parentName && guard++ < 64) {
+      const pn = nodeByName.get(parentName.toLowerCase())
+      if (!pn) break
+      if (!isSceneRoot(pn) && hasChannel(pn)) return false
+      parentName = pn.parent
+    }
+    return true
+  })
+  const root = topAnimated.length === 1 && depthOf(topAnimated[0]) <= 2 ? topAnimated[0] : undefined
   if (!root) return offset
   const rootPose = sampleInterpolatedChannel(interp.get(root.identifier.toLowerCase())!, 0)
   const t = new THREE.Vector3(rootPose.t[0], rootPose.t[1], rootPose.t[2])
@@ -167,7 +218,6 @@ export default function ModelViewer({ model }: Props) {
   const [animPlaying, setAnimPlaying] = useState(false)
   const [animSpeed, setAnimSpeed] = useState(1)
   const [animMatchInfo, setAnimMatchInfo] = useState<string>("")
-  const [animDbg, setAnimDbg] = useState<string>("")
   const [webglError, setWebglError] = useState<string | null>(null)
   const materialsRef = useRef<THREE.MeshStandardMaterial[]>([])
   const modelMaterialsRef = useRef<LoadedMaterial[]>([])
@@ -176,7 +226,6 @@ export default function ModelViewer({ model }: Props) {
   const animPlayingRef = useRef(false)
   const animSpeedRef = useRef(1)
   const animDebugRef = useRef<THREE.Group | null>(null)
-  const animDbgTextRef = useRef<string>("")
   const animLastTsRef = useRef<number | null>(null)
   const animRootOffsetRef = useRef<THREE.Vector3>(new THREE.Vector3())
 
@@ -197,7 +246,7 @@ export default function ModelViewer({ model }: Props) {
   useEffect(() => { animSpeedRef.current = animSpeed }, [animSpeed])
   useEffect(() => {
     if (!animData) return
-    const id = setInterval(() => { setAnimTime(animTimeRef.current); setAnimDbg(animDbgTextRef.current) }, 100)
+    const id = setInterval(() => { setAnimTime(animTimeRef.current) }, 100)
     return () => clearInterval(id)
   }, [animData])
 
@@ -420,6 +469,7 @@ export default function ModelViewer({ model }: Props) {
       group.add(obj)
     }
     scene.add(group)
+    ;(window as any).__rev = { scene, group, materials, model, camera, controls, renderer }
 
     // Debug animation points (MVP): shows sampled channel translations over time.
     const animDebug = new THREE.Group()
@@ -485,7 +535,7 @@ export default function ModelViewer({ model }: Props) {
           obj.scale.set(pose.s[0], pose.s[1], pose.s[2])
         })
 
-        // CPU skinning MVP: hierarchy + bind-pose inverse when available.
+        // CPU skinning MVP: hierarchy of bind-local transforms + sampled pose channels.
         const nodes = model.nodes || []
         const nodeNames = nodes.map((n) => n.identifier.toLowerCase())
         const nodeIndexByName = new Map<string, number>()
@@ -501,8 +551,8 @@ export default function ModelViewer({ model }: Props) {
           bindPoseByName.set(k, sampleInterpolatedChannel(ch as any, t0))
         }
         // Only exact node names: BlendBone nodes in BigWorld .visual are helper leaf nodes
-        // whose bind-local transform equals inverse(parent world bind). They are animated
-        // implicitly via their parent bone and must not inherit the base bone's local channel.
+        // that are animated implicitly via their parent bone and must not inherit the
+        // base bone's local channel.
         const getPose = (name: string) => poseByName.get(name.toLowerCase())
         const getBindPose = (name: string) => bindPoseByName.get(name.toLowerCase())
 
@@ -546,19 +596,6 @@ export default function ModelViewer({ model }: Props) {
           return m
         })
         const parentIndex = nodes.map((n) => n.parent ? (nodeIndexByName.get(n.parent.toLowerCase()) ?? -1) : -1)
-        const worldBind: THREE.Matrix4[] = nodes.map(() => new THREE.Matrix4())
-        for (let i = 0; i < nodes.length; i++) {
-          const p = parentIndex[i]
-          if (p >= 0 && worldBind[p]) worldBind[i].multiplyMatrices(worldBind[p], localBind[i])
-          else worldBind[i].copy(localBind[i])
-        }
-        const invWorldBind: THREE.Matrix4[] = worldBind.map((m) => {
-          const inv = m.clone()
-          inv.invert()
-          const e = inv.elements
-          if (e.some((x) => !Number.isFinite(x))) inv.identity()
-          return inv
-        })
 
         const localAnim: THREE.Matrix4[] = nodes.map(() => new THREE.Matrix4())
         for (let i = 0; i < nodes.length; i++) {
@@ -569,23 +606,81 @@ export default function ModelViewer({ model }: Props) {
           const scl = safeVec3(pz.s, 1)
           localAnim[i].compose(pos, quat, scl)
         }
-        const worldAnim: THREE.Matrix4[] = nodes.map(() => new THREE.Matrix4())
+        // Root-motion clips store the skeleton root channel in model/scene space.
+        // Usually the root sits directly under an identity "Scene Root", so local
+        // and scene space coincide. But some rigs (e.g. 20512) put the root under a
+        // static scaled helper parent ("HP_root" with scale ~0.0164 and "biped"
+        // bind-local scale ~61.14). Compose that topmost animated node's channel as
+        // a scene-space pose by converting it into its parent's local space first.
+        const isSceneRootNode = (i: number) => nodeNames[i] === "scene root"
+        const hasPose = nodes.map((_, i) => !!getPose(nodeNames[i]))
+        const depth = new Int32Array(nodes.length)
+        for (let i = 0; i < nodes.length; i++) {
+          if (parentIndex[i] >= 0) depth[i] = depth[parentIndex[i]] + 1
+        }
+        const matricesClose = (a: THREE.Matrix4, b: THREE.Matrix4) => {
+          const ae = a.elements
+          const be = b.elements
+          for (let k = 0; k < 16; k++) {
+            const scale = Math.max(1, Math.abs(be[k]))
+            if (Math.abs(ae[k] - be[k]) > 1e-3 * scale) return false
+          }
+          return true
+        }
+        const hasAnimatedNonSceneAncestor = new Uint8Array(nodes.length)
+        const topAnimated: number[] = []
         for (let i = 0; i < nodes.length; i++) {
           const p = parentIndex[i]
-          if (p >= 0) worldAnim[i].multiplyMatrices(worldAnim[p], localAnim[i])
-          else worldAnim[i].copy(localAnim[i])
+          if (p >= 0) {
+            const anc = hasAnimatedNonSceneAncestor[p] !== 0 || (!isSceneRootNode(p) && hasPose[p])
+            hasAnimatedNonSceneAncestor[i] = anc ? 1 : 0
+          }
+          if (hasPose[i] && !isSceneRootNode(i) && !hasAnimatedNonSceneAncestor[i]) {
+            topAnimated.push(i)
+          }
+        }
+        // Scene-space root handling applies only to a single root bone near the
+        // top of the hierarchy whose channel pose is not just the bind-local pose.
+        // Deep local bone tracks (10268) and sparse multi-bone face/hair clips are
+        // authored in parent-local space and must be left untouched.
+        const topWorldPose = new Uint8Array(nodes.length)
+        if (topAnimated.length === 1) {
+          const i = topAnimated[0]
+          if (depth[i] <= 2 && !matricesClose(localAnim[i], localBind[i])) {
+            topWorldPose[i] = 1
+          }
+        }
+        const worldAnim: THREE.Matrix4[] = nodes.map(() => new THREE.Matrix4())
+        const invParent = new THREE.Matrix4()
+        for (let i = 0; i < nodes.length; i++) {
+          const p = parentIndex[i]
+          if (p >= 0) {
+            if (topWorldPose[i]) {
+              invParent.copy(worldAnim[p]).invert()
+              const ie = invParent.elements
+              if (ie.some((x) => !Number.isFinite(x))) invParent.identity()
+              localAnim[i].premultiply(invParent)
+            }
+            worldAnim[i].multiplyMatrices(worldAnim[p], localAnim[i])
+          } else {
+            worldAnim[i].copy(localAnim[i])
+          }
         }
         const skinByNodeName = new Map<string, THREE.Matrix4>()
-        let badSkin = 0
         for (let i = 0; i < nodes.length; i++) {
-          const m = new THREE.Matrix4().multiplyMatrices(worldAnim[i], invWorldBind[i])
+          // Palette entries are BlendBone helper nodes. Their bind-local transform
+          // already maps mesh bind space into the parent bone's local space (it is
+          // not necessarily inverse(parent world bind); e.g. 21001 stores a
+          // non-identity helper bind transform). The skinning matrix is therefore
+          // the helper node's animated world matrix itself, with no extra inverse
+          // bind applied.
+          const m = worldAnim[i].clone()
           const e = m.elements
           let bad = false
           for (let k = 0; k < 16; k++) { if (!Number.isFinite(e[k])) { bad = true; break } }
-          if (bad) { m.identity(); badSkin++ }
+          if (bad) m.identity()
           skinByNodeName.set(nodeNames[i], m)
         }
-        ;(animDbgTextRef as any)._badSkin = badSkin
 
         const hasBones = skinByNodeName.size > 0
         if (hasBones) {
@@ -595,8 +690,6 @@ export default function ModelViewer({ model }: Props) {
           const outN = new THREE.Vector3()
           const tmpV = new THREE.Vector3()
           const tmpN = new THREE.Vector3()
-          let nanCount = 0
-          let skinnedMeshes = 0
           group.traverse((obj) => {
             const meshObj = obj as THREE.Mesh
             if (!meshObj.isMesh) return
@@ -605,7 +698,6 @@ export default function ModelViewer({ model }: Props) {
             const basePos = meshObj.userData.basePositions as Float32Array | undefined
             const baseNorm = meshObj.userData.baseNormals as Float32Array | undefined
             if (!bi || !bw || !basePos || !baseNorm) return
-            skinnedMeshes++
             // Palette: renderSet node list for this mesh, fallback to global visual node list
             const paletteNames = (meshObj.userData.nodeNames as string[] | undefined) ?? nodeNames
             const palette = paletteNames.map((nm) => {
@@ -645,7 +737,6 @@ export default function ModelViewer({ model }: Props) {
               if (outN.lengthSq() > 1e-8) outN.normalize(); else outN.copy(nrm)
               if (!Number.isFinite(outV.x) || !Number.isFinite(outV.y) || !Number.isFinite(outV.z) ||
                   !Number.isFinite(outN.x) || !Number.isFinite(outN.y) || !Number.isFinite(outN.z)) {
-                nanCount++
                 posArr[i3] = basePos[i3]; posArr[i3 + 1] = basePos[i3 + 1]; posArr[i3 + 2] = basePos[i3 + 2]
                 normArr[i3] = baseNorm[i3]; normArr[i3 + 1] = baseNorm[i3 + 1]; normArr[i3 + 2] = baseNorm[i3 + 2]
               } else {
@@ -657,7 +748,6 @@ export default function ModelViewer({ model }: Props) {
             normAttr.needsUpdate = true
             geom.computeBoundingSphere()
           })
-          animDbgTextRef.current = `skinnedMeshes=${skinnedMeshes} nan=${nanCount} badSkin=${(animDbgTextRef as any)._badSkin ?? 0} t=${animTimeRef.current.toFixed(2)}`
         }
       }
 
@@ -791,7 +881,6 @@ export default function ModelViewer({ model }: Props) {
                     <button type="button" className="rounded border border-white/15 px-2 py-0.5 hover:bg-white/10" onClick={() => setAnimSpeed(1)}>1x</button>
                   </div>
                   {animMatchInfo && <div className="text-[10px] text-slate-400">{animMatchInfo}</div>}
-                  {animDbg && <div className="text-[10px] text-amber-300">{animDbg}</div>}
                   <div className="text-[10px] text-slate-400">Парсинг/сэмплинг каналов (type 1/3/4/2004/2005), CPU-скиннинг вершин (3 влияния) и rigid apply по имени mesh/node. Для клипов с мировыми координатами корня модель горизонтально центрируется по старту клипа (Y и движение корня сохраняются).</div>
                 </div>
               )}
