@@ -222,7 +222,7 @@ export async function openGameFolder(files: File[]): Promise<ArchiveInfo> {
   // Build families from the actually-opened files (skip unsupported)
   buildFamilies(opened);
 
-  return { name: "res (VFS)", entries: totalEntries, archives: opened.length };
+  return { name: "res", entries: totalEntries, archives: opened.length };
 }
 
 function listVirtualDir(relDir: string): PgEntry[] {

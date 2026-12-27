@@ -14,8 +14,10 @@ import {
 import { listDir, openGameFolder, readFileResolved, type PgEntry } from "@/lib/pg"
 import { ddsToDataUrl } from "@/lib/dds"
 import { loadModelPreview, type LoadedModel } from "@/lib/modelLoader"
+import { decompileInWorker } from "@/lib/decompile-worker"
 import { buildChildrenMap } from "@/lib/pgTree"
 import ModelViewer from "@/components/ModelViewer"
+import { CodeViewer } from "@/components/CodeViewer"
 import {
   loadIndexCache,
   saveIndexCache,
@@ -93,9 +95,30 @@ function isVideoName(name: string) {
   const lower = name.toLowerCase()
   return [".mp4", ".webm", ".mov"].some((ext) => lower.endsWith(ext))
 }
+// Текстовые форматы из PLAN.md (скрипты/текст в архивах игры): def/fxm/proto/pyx/bat/ini/tab/txt/sql/track/pubkey + <noext>.
+// Остальные неизвестные расширения решаются через looksLikeText() по содержимому.
+const TEXT_EXTS = [
+  ".txt", ".sql", ".def", ".fxm", ".proto", ".pyx", ".tab", ".track", ".ini", ".cfg", ".bat", ".pubkey",
+  ".xml", ".json", ".csv", ".log", ".md", ".yaml", ".yml", ".properties", ".lua", ".py",
+]
 function isTextName(name: string) {
   const lower = name.toLowerCase()
-  return [".txt", ".xml", ".ini", ".cfg", ".lua", ".json", ".csv", ".fx", ".hlsl", ".glsl", ".vsh", ".psh", ".sfx", ".mtl", ".log", ".dat", ".lst", ".def", ".properties", ".py"].some((ext) => lower.endsWith(ext))
+  if (TEXT_EXTS.some((ext) => lower.endsWith(ext))) return true
+  const base = lower.split("/").pop() ?? lower
+  return base.length > 0 && !base.includes(".") // <noext>
+}
+function looksLikeText(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return true
+  const sample = bytes.subarray(0, Math.min(bytes.length, 8192))
+  let control = 0
+  for (let i = 0; i < sample.length; i++) {
+    const b = sample[i]
+    if (b === 0) return false // NUL => binary
+    // allow common whitespace/control: tab(9), lf(10), cr(13), ff(12)
+    if (b < 7 || (b > 13 && b < 32) || b === 127) control++
+  }
+  // if too many weird control chars, treat as binary
+  return control / sample.length < 0.02
 }
 function isModelName(name: string) {
   const lower = name.toLowerCase()
@@ -265,7 +288,7 @@ export default function App() {
         const cached = await loadIndexCache(last.key)
         if (!cached || cached.length === 0) return
         folderFingerprintRef.current = last.key
-        setArchiveName(last.label || "res (VFS)")
+        setArchiveName(last.label || "res")
         applyIndex(cached, "cache")
         setCacheSaveState("saved")
         if (handle) {
@@ -604,7 +627,7 @@ export default function App() {
         else setPreviewState({ status: "video", path, name, url, bytes, sourceArchive })
         return
       }
-      if (isTextName(name)) {
+      if (isTextName(name) && looksLikeText(bytes)) {
         const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes)
         setPreviewState({ status: "text", path, name, text, bytes, sourceArchive })
         return
@@ -637,12 +660,38 @@ export default function App() {
         return
       }
       if (isScriptName(name)) {
-        // decompile via worker-less direct call? Keep simple: show as unsupported for now in this recovered build.
-        // TODO: restore decompile worker integration.
-        setPreviewState({ status: "unsupported", path, name, message: "Скрипт найден. Декомпиляция будет подключена в этом билде следующим шагом.", bytes, sourceArchive })
+        setPreviewState({ status: "loading", path, name, note: "Декомпиляция скрипта..." })
+        try {
+          const dec = await decompileInWorker(bytes)
+          if (previewReq.current !== req) return
+          setPreviewState({
+            status: "script",
+            path,
+            name,
+            source: dec.source,
+            clean: dec.clean,
+            bytes,
+            sourceArchive,
+          })
+        } catch (e) {
+          if (previewReq.current !== req) return
+          setPreviewState({
+            status: "error",
+            path,
+            name,
+            message: e instanceof Error ? e.message : String(e),
+            bytes,
+            sourceArchive,
+          })
+        }
         return
       }
-      setPreviewState({ status: "unsupported", path, name, message: "Этот тип файла пока не поддерживается для предпросмотра. Можно скачать файл.", bytes, sourceArchive })
+      if (looksLikeText(bytes)) {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes)
+        setPreviewState({ status: "text", path, name, text, bytes, sourceArchive })
+        return
+      }
+      setPreviewState({ status: "unsupported", path, name, message: "Этот тип файла не поддерживается для предпросмотра. Можно скачать файл.", bytes, sourceArchive })
     } catch (e) {
       if (previewReq.current !== req) return
       setPreviewState({ status: "error", path, name, message: e instanceof Error ? e.message : String(e) })
@@ -903,10 +952,20 @@ export default function App() {
               {preview.status === "text" && (
                 <div className="flex h-full min-h-0 flex-col">
                   <div className="border-b px-4 py-2 text-xs text-muted-foreground">Текст: {preview.name}</div>
-                  <ScrollArea className="min-h-0 flex-1"><pre className="p-4 text-[12px] leading-5 whitespace-pre-wrap break-words font-mono"><code>{preview.text}</code></pre></ScrollArea>
+                  <div className="min-h-0 flex-1">
+                    <CodeViewer value={preview.text} path={preview.path} />
+                  </div>
                 </div>
               )}
-              {preview.status === "model" && (
+                            {preview.status === "script" && (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="border-b px-4 py-2 text-xs text-muted-foreground">Скрипт: {preview.name}</div>
+                  <div className="min-h-0 flex-1">
+                    <CodeViewer value={preview.source} path={preview.name.replace(/\.o$/i, ".txt")} />
+                  </div>
+                </div>
+              )}
+{preview.status === "model" && (
                 <div className="flex h-full min-h-0 flex-col">
                   <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
                     <span>Модель: {preview.name}</span>
@@ -962,3 +1021,13 @@ function downloadBlob(name: string, bytes: Uint8Array, mime: string) {
   a.remove()
   URL.revokeObjectURL(url)
 }
+
+
+
+
+
+
+
+
+
+
